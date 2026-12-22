@@ -218,5 +218,73 @@ class TestNetworkAndIsolation(unittest.TestCase):
         self.assertEqual(report["checks"][1]["status"], "pass")
 
 
+class TestSecretScanRegression(unittest.TestCase):
+    def _scan_temp_dir(self, files: dict[str, str]) -> dict:
+        import shutil
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="preflight_secret_"))
+        try:
+            for name, content in files.items():
+                target = tmp / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            report = preflight.run_preflight(repo=tmp, domain="example.com")
+            return by_id(report)["secret-scan"]
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_env_example_and_sample_exempted(self) -> None:
+        res = self._scan_temp_dir(
+            {
+                "index.html": "<html><body>ok</body></html>",
+                ".env.example": "API_KEY=your_api_key_here\n",
+                ".env.sample": "DB_PASS=replace_me_placeholder\n",
+            }
+        )
+        self.assertEqual(res["status"], "pass")
+        self.assertIn("info:", res["evidence"])
+
+    def test_google_api_key_detected(self) -> None:
+        fake_google_key = "AIza" + "SyB1234567890abcdefghijklmnopqrstuv"
+        res = self._scan_temp_dir(
+            {
+                "index.html": "<html><body>ok</body></html>",
+                "app.js": f'const key = "{fake_google_key}";\n',
+            }
+        )
+        self.assertEqual(res["status"], "fail")
+        self.assertIn("Google API Key", res["evidence"])
+
+    def test_generic_secret_assignment_and_placeholder_exclusion(self) -> None:
+        res_placeholder = self._scan_temp_dir(
+            {
+                "index.html": "<html><body>ok</body></html>",
+                "config.js": 'const api_key = "your_example_api_key_placeholder";\n',
+            }
+        )
+        self.assertEqual(res_placeholder["status"], "pass")
+
+        res_real = self._scan_temp_dir(
+            {
+                "index.html": "<html><body>ok</body></html>",
+                "config.js": 'const secret_key = "9f8e7d6c5b4a3210fedcba987654";\n',
+            }
+        )
+        self.assertEqual(res_real["status"], "fail")
+        self.assertIn("Generic Secret Assignment", res_real["evidence"])
+
+    def test_jwt_detected(self) -> None:
+        fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        res = self._scan_temp_dir(
+            {
+                "index.html": "<html><body>ok</body></html>",
+                "auth.js": f'const token = "{fake_jwt}";\n',
+            }
+        )
+        self.assertEqual(res["status"], "fail")
+        self.assertIn("JWT Token", res["evidence"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -28,11 +28,21 @@ NETWORK_TIMEOUT_SECONDS = 10
 PREVIEW_HOST_SUFFIXES = (".pages.dev", ".workers.dev", ".vercel.app", ".netlify.app")
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 
+ENV_EXAMPLE_NAMES = {".env.example", ".env.sample"}
+PLACEHOLDER_SECRET_RE = re.compile(
+    r"(?i)(example|placeholder|changeme|replace[_-]?me|your[_-]|dummy|sample|test[_-]?only|fake[_-]?key|xxx+|^\*+$|<[^>]+>)"
+)
+GENERIC_SECRET_PATTERN = re.compile(
+    r"(?i)\b(?:api_?key|secret_?key|access_?token|auth_?token|client_?secret|private_?key|password)\b\s*[:=]\s*[\"']([^\"'\s]{12,})[\"']"
+)
+
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("AWS Access Key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("Stripe Secret Key", re.compile(r"\bsk_(?:live|test)_[0-9a-zA-Z]{16,}\b")),
     ("GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36}\b")),
     ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[0-9a-zA-Z_]{22,}\b")),
+    ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("JWT Token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     ("OpenAI/API Secret Key", re.compile(r"\bsk-(?:proj-|ant-)?[a-zA-Z0-9_-]{24,}\b")),
     ("Slack Token", re.compile(r"\bxox[baprs]-[0-9a-zA-Z-]{10,}\b")),
     (
@@ -1485,8 +1495,23 @@ def check_favicon(ctx: PreflightContext) -> CheckResult:
 # ---------------------------------------------------------------------------
 
 
+def _scan_text_for_secrets(content: str, location: str) -> list[str]:
+    hits: list[str] = []
+    for label, pattern in SECRET_PATTERNS:
+        if pattern.search(content):
+            hits.append(f"{label} in {location}")
+            break
+    for match in GENERIC_SECRET_PATTERN.finditer(content):
+        val = match.group(1)
+        if not PLACEHOLDER_SECRET_RE.search(val):
+            hits.append(f"Generic Secret Assignment in {location}")
+            break
+    return hits
+
+
 def check_secret_scan(ctx: PreflightContext) -> CheckResult:
     findings: list[str] = []
+    info_notes: list[str] = []
 
     if ctx.repo and ctx.repo.is_dir():
         for root, dirs, files in os.walk(ctx.repo):
@@ -1495,6 +1520,9 @@ def check_secret_scan(ctx: PreflightContext) -> CheckResult:
             for fname in files:
                 fpath = root_path / fname
                 rel = str(fpath.relative_to(ctx.repo))
+                if fname in ENV_EXAMPLE_NAMES:
+                    info_notes.append(rel)
+                    continue
                 if fname == ".env" or fname.startswith(".env."):
                     # .env inside deployed site_dir is always a critical leak
                     if ctx.site_dir and (
@@ -1510,10 +1538,7 @@ def check_secret_scan(ctx: PreflightContext) -> CheckResult:
                     content = fpath.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
-                for label, pattern in SECRET_PATTERNS:
-                    if pattern.search(content):
-                        findings.append(f"{label} in {rel}")
-                        break
+                findings.extend(_scan_text_for_secrets(content, rel))
 
     if ctx.url:
         try:
@@ -1525,9 +1550,7 @@ def check_secret_scan(ctx: PreflightContext) -> CheckResult:
         resp, _ = ctx.get_live_home()
         if resp is not None:
             html_text = resp[2].decode("utf-8", errors="replace")
-            for label, pattern in SECRET_PATTERNS:
-                if pattern.search(html_text):
-                    findings.append(f"{label} exposed in live homepage HTML")
+            findings.extend(_scan_text_for_secrets(html_text, "live homepage HTML"))
 
     if findings:
         return CheckResult(
@@ -1540,13 +1563,17 @@ def check_secret_scan(ctx: PreflightContext) -> CheckResult:
             fix_hint="STOP deployment. Remove secrets/env files from repo & build output, and rotate any exposed keys.",
         )
 
+    evidence = "No exposed .env files or secret key patterns detected"
+    if info_notes:
+        evidence += f" (info: exempted template env file(s): {', '.join(info_notes[:3])})"
+
     return CheckResult(
         id="secret-scan",
         category="E",
         severity="blocker",
         status="pass",
         auto_fixable=False,
-        evidence="No exposed .env files or secret key patterns detected",
+        evidence=evidence,
     )
 
 
