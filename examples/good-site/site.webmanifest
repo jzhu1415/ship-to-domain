@@ -1,0 +1,6 @@
+{
+  "name": "Acme Launch",
+  "short_name": "Acme",
+  "start_url": "/",
+  "display": "standalone"
+}

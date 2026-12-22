@@ -1,0 +1,222 @@
+"""Tests for scripts/preflight.py (zero-dependency unittest suite)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+import preflight  # noqa: E402
+
+BROKEN_SITE = ROOT / "examples" / "broken-site"
+GOOD_SITE = ROOT / "examples" / "good-site"
+PREFLIGHT_SCRIPT = SCRIPTS_DIR / "preflight.py"
+
+
+def by_id(report: dict) -> dict[str, dict]:
+    return {item["id"]: item for item in report["checks"]}
+
+
+class TestPreflightFixtures(unittest.TestCase):
+    def test_broken_site_catches_all_planted_pitfalls(self) -> None:
+        report = preflight.run_preflight(repo=BROKEN_SITE, domain="example.com")
+        checks = by_id(report)
+
+        self.assertFalse(report["launch_ready"])
+        self.assertGreaterEqual(report["summary"]["blockers_failed"], 4)
+
+        expected_fails = [
+            "robots-exists",
+            "robots-sitemap-line",
+            "sitemap-exists",
+            "canonical",
+            "noindex-accident",
+            "title-desc",
+            "lang-attr",
+            "og-tags",
+            "og-image",
+            "twitter-card",
+            "favicon",
+            "secret-scan",
+            "security-headers",
+            "csp-present",
+            "mixed-content",
+            "www-canonical-host",
+            "hsts",
+        ]
+        for check_id in expected_fails:
+            with self.subTest(check_id=check_id):
+                self.assertEqual(
+                    checks[check_id]["status"],
+                    "fail",
+                    f"Expected {check_id} to fail on broken-site, got {checks[check_id]}",
+                )
+
+    def test_good_site_zero_blockers_and_zero_false_positives(self) -> None:
+        report = preflight.run_preflight(repo=GOOD_SITE, domain="example.com")
+        checks = by_id(report)
+
+        self.assertTrue(report["launch_ready"])
+        self.assertEqual(report["summary"]["blockers_failed"], 0)
+        self.assertEqual(report["summary"]["warns_failed"], 0)
+        self.assertEqual(report["summary"]["infos_failed"], 0)
+
+        for check_id, item in checks.items():
+            if item["status"] != "skip":
+                with self.subTest(check_id=check_id):
+                    self.assertEqual(
+                        item["status"],
+                        "pass",
+                        f"Expected {check_id} to pass on good-site, got {item}",
+                    )
+
+
+class TestPreflightCLI(unittest.TestCase):
+    def test_cli_json_and_exit_codes(self) -> None:
+        proc_broken = subprocess.run(
+            [
+                sys.executable,
+                str(PREFLIGHT_SCRIPT),
+                "--repo",
+                str(BROKEN_SITE),
+                "--domain",
+                "example.com",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_broken.returncode, 1)
+        data = json.loads(proc_broken.stdout)
+        self.assertFalse(data["launch_ready"])
+        self.assertIn("checks", data)
+        for check in data["checks"]:
+            for field in (
+                "id",
+                "category",
+                "severity",
+                "status",
+                "auto_fixable",
+                "evidence",
+                "fix_hint",
+            ):
+                self.assertIn(field, check)
+
+        proc_good = subprocess.run(
+            [
+                sys.executable,
+                str(PREFLIGHT_SCRIPT),
+                "--repo",
+                str(GOOD_SITE),
+                "--domain",
+                "example.com",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_good.returncode, 0)
+        good_data = json.loads(proc_good.stdout)
+        self.assertTrue(good_data["launch_ready"])
+
+    def test_cli_invalid_args_exit_2(self) -> None:
+        proc_missing = subprocess.run(
+            [sys.executable, str(PREFLIGHT_SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_missing.returncode, 2)
+
+        proc_bad_repo = subprocess.run(
+            [sys.executable, str(PREFLIGHT_SCRIPT), "--repo", "/nonexistent/path/xyz"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_bad_repo.returncode, 2)
+
+
+class TestNetworkAndIsolation(unittest.TestCase):
+    def test_live_url_checks_pass_with_mocked_network(self) -> None:
+        good_html = (GOOD_SITE / "index.html").read_bytes()
+        good_robots = (GOOD_SITE / "robots.txt").read_bytes()
+        good_sitemap = (GOOD_SITE / "sitemap.xml").read_bytes()
+        good_png = (GOOD_SITE / "og.png").read_bytes()
+        sec_headers = {
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "strict-origin-when-cross-origin",
+            "x-frame-options": "DENY",
+            "strict-transport-security": "max-age=31536000; includeSubDomains",
+            "content-security-policy": "default-src 'self'",
+        }
+
+        def fake_http_fetch(url: str, *, follow_redirects: bool = True, method: str = "GET", timeout: int = 10):
+            if url == "http://example.com/" and not follow_redirects:
+                return 301, {"location": "https://example.com/"}, b""
+            if url == "https://www.example.com/" and not follow_redirects:
+                return 301, {"location": "https://example.com/"}, b""
+            if url == "https://example.com/":
+                return 200, sec_headers, good_html
+            if url == "https://example.com/robots.txt":
+                return 200, {}, good_robots
+            if url == "https://example.com/sitemap.xml":
+                return 200, {}, good_sitemap
+            if url == "https://example.com/og.png":
+                return 200, {"content-type": "image/png"}, good_png
+            if url == "https://example.com/.env":
+                return 404, {}, b"Not Found"
+            return 404, {}, b""
+
+        with patch.object(
+            preflight.socket,
+            "getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 0))],
+        ), patch.object(preflight, "http_fetch", side_effect=fake_http_fetch):
+            report = preflight.run_preflight(url="https://example.com")
+
+        checks = by_id(report)
+        self.assertTrue(report["launch_ready"])
+        for cid in ("dns-resolves", "https-ok", "http-redirect", "www-canonical-host", "hsts"):
+            self.assertEqual(checks[cid]["status"], "pass", f"{cid}: {checks[cid]}")
+
+    def test_timeout_marks_unverified_not_pass(self) -> None:
+        with patch.object(
+            preflight.socket, "getaddrinfo", side_effect=TimeoutError("timed out")
+        ), patch.object(
+            preflight, "http_fetch", side_effect=TimeoutError("timed out")
+        ):
+            report = preflight.run_preflight(url="https://example.com")
+
+        checks = by_id(report)
+        self.assertEqual(checks["dns-resolves"]["status"], "unverified")
+        self.assertEqual(checks["https-ok"]["status"], "unverified")
+        self.assertEqual(checks["http-redirect"]["status"], "unverified")
+
+    def test_single_check_exception_does_not_abort_suite(self) -> None:
+        def boom(_ctx):
+            raise RuntimeError("boom")
+
+        with patch.object(
+            preflight,
+            "ALL_CHECKS",
+            [boom, preflight.check_robots_exists],
+        ):
+            report = preflight.run_preflight(repo=GOOD_SITE, domain="example.com")
+
+        self.assertEqual(len(report["checks"]), 2)
+        self.assertEqual(report["checks"][0]["status"], "unverified")
+        self.assertEqual(report["checks"][1]["status"], "pass")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
