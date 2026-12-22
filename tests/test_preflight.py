@@ -29,6 +29,7 @@ class TestPreflightFixtures(unittest.TestCase):
         report = preflight.run_preflight(repo=BROKEN_SITE, domain="example.com")
         checks = by_id(report)
 
+        self.assertEqual(report["summary"]["total"], 28)
         self.assertFalse(report["launch_ready"])
         self.assertGreaterEqual(report["summary"]["blockers_failed"], 4)
 
@@ -44,12 +45,18 @@ class TestPreflightFixtures(unittest.TestCase):
             "og-image",
             "twitter-card",
             "favicon",
+            "jsonld-valid",
+            "h1-single",
+            "img-alt",
+            "broken-links",
             "secret-scan",
             "security-headers",
             "csp-present",
             "mixed-content",
             "www-canonical-host",
             "hsts",
+            "viewport",
+            "img-format",
         ]
         for check_id in expected_fails:
             with self.subTest(check_id=check_id):

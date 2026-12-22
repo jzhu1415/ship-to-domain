@@ -97,7 +97,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class HTMLInspector(html.parser.HTMLParser):
-    """Lightweight stdlib HTML parser extracting SEO, social, and mixed-content signals."""
+    """Lightweight stdlib HTML parser extracting SEO, social, content, and perf signals."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -105,12 +105,20 @@ class HTMLInspector(html.parser.HTMLParser):
         self.title: Optional[str] = None
         self._in_title = False
         self._title_parts: list[str] = []
+        self._in_jsonld = False
+        self._jsonld_parts: list[str] = []
+        self.jsonld_blocks: list[str] = []
+        self.h1_count: int = 0
         self.meta_tags: list[dict[str, str]] = []
         self.links: list[dict[str, str]] = []
+        self.images: list[dict[str, Optional[str]]] = []
+        self.anchor_hrefs: list[str] = []
+        self.asset_refs: list[str] = []
         self.mixed_content_urls: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
         tag_lower = tag.lower()
+        raw_attrs = {k.lower(): v for k, v in attrs}
         attr_map = {k.lower(): (v or "") for k, v in attrs}
 
         if tag_lower == "html":
@@ -118,29 +126,66 @@ class HTMLInspector(html.parser.HTMLParser):
         elif tag_lower == "title":
             self._in_title = True
             self._title_parts = []
+        elif tag_lower == "h1":
+            self.h1_count += 1
         elif tag_lower == "meta":
             self.meta_tags.append(attr_map)
+        elif tag_lower == "a":
+            href = attr_map.get("href", "").strip()
+            if href:
+                self.anchor_hrefs.append(href)
         elif tag_lower == "link":
             self.links.append(attr_map)
             rel = attr_map.get("rel", "").lower()
             href = attr_map.get("href", "")
+            if "stylesheet" in rel and href:
+                self.asset_refs.append(href)
             if href.startswith("http://") and any(
                 r in rel for r in ("stylesheet", "icon", "preload", "manifest")
             ):
                 self.mixed_content_urls.append(f"<link rel={rel!r} href={href!r}>")
-        elif tag_lower in {"script", "img", "iframe", "source", "video", "audio"}:
+        elif tag_lower == "script":
+            if attr_map.get("type", "").lower().strip() == "application/ld+json":
+                self._in_jsonld = True
+                self._jsonld_parts = []
+            src = attr_map.get("src", "")
+            if src:
+                self.asset_refs.append(src)
+                if src.startswith("http://"):
+                    self.mixed_content_urls.append(f"<script src={src!r}>")
+        elif tag_lower == "img":
+            src = attr_map.get("src", "")
+            self.images.append(
+                {
+                    "src": src,
+                    "alt": raw_attrs.get("alt"),
+                    "width": raw_attrs.get("width"),
+                    "height": raw_attrs.get("height"),
+                }
+            )
+            if src:
+                self.asset_refs.append(src)
+                if src.startswith("http://"):
+                    self.mixed_content_urls.append(f"<img src={src!r}>")
+        elif tag_lower in {"iframe", "source", "video", "audio"}:
             src = attr_map.get("src", "")
             if src.startswith("http://"):
                 self.mixed_content_urls.append(f"<{tag_lower} src={src!r}>")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "title" and self._in_title:
+        tag_lower = tag.lower()
+        if tag_lower == "title" and self._in_title:
             self._in_title = False
             self.title = "".join(self._title_parts).strip()
+        elif tag_lower == "script" and self._in_jsonld:
+            self._in_jsonld = False
+            self.jsonld_blocks.append("".join(self._jsonld_parts).strip())
 
     def handle_data(self, data: str) -> None:
         if self._in_title:
             self._title_parts.append(data)
+        elif self._in_jsonld:
+            self._jsonld_parts.append(data)
 
     def get_meta_by_name(self, name: str) -> list[str]:
         target = name.lower()
@@ -1747,6 +1792,561 @@ def check_mixed_content(ctx: PreflightContext) -> CheckResult:
     )
 
 
+# ---------------------------------------------------------------------------
+# Category D: Structured Data & Content
+# ---------------------------------------------------------------------------
+
+
+def check_jsonld_valid(ctx: PreflightContext) -> CheckResult:
+    insp, err = ctx.get_primary_html()
+    if err == "TIMEOUT":
+        return CheckResult(
+            id="jsonld-valid",
+            category="D",
+            severity="warn",
+            status="unverified",
+            auto_fixable=True,
+            evidence="Timed out fetching homepage",
+        )
+    if insp is None:
+        return CheckResult(
+            id="jsonld-valid",
+            category="D",
+            severity="warn",
+            status="fail",
+            auto_fixable=True,
+            evidence=err or "Could not parse homepage HTML",
+        )
+
+    if not insp.jsonld_blocks:
+        return CheckResult(
+            id="jsonld-valid",
+            category="D",
+            severity="warn",
+            status="fail",
+            auto_fixable=True,
+            evidence="No <script type='application/ld+json'> structured data found",
+            fix_hint="Add a valid WebSite/SoftwareApplication JSON-LD block in <head>.",
+        )
+
+    for idx, block in enumerate(insp.jsonld_blocks, start=1):
+        try:
+            data = json.loads(block)
+        except json.JSONDecodeError as exc:
+            return CheckResult(
+                id="jsonld-valid",
+                category="D",
+                severity="warn",
+                status="fail",
+                auto_fixable=True,
+                evidence=f"JSON-LD block #{idx} is invalid JSON: {exc}",
+                fix_hint="Fix JSON syntax in <script type='application/ld+json'>.",
+            )
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if not isinstance(item, dict) or "@type" not in item:
+                return CheckResult(
+                    id="jsonld-valid",
+                    category="D",
+                    severity="warn",
+                    status="fail",
+                    auto_fixable=True,
+                    evidence=f"JSON-LD block #{idx} missing @type",
+                    fix_hint="Include @context and @type in JSON-LD.",
+                )
+            item_url = item.get("url")
+            if isinstance(item_url, str) and item_url:
+                parsed = urllib.parse.urlparse(item_url)
+                if is_preview_or_local_host(parsed.netloc) or (
+                    ctx.domain and parsed.netloc and not hosts_match(parsed.netloc, ctx.domain)
+                ):
+                    return CheckResult(
+                        id="jsonld-valid",
+                        category="D",
+                        severity="warn",
+                        status="fail",
+                        auto_fixable=True,
+                        evidence=f"JSON-LD url ({item_url}) does not match production domain",
+                        fix_hint="Update JSON-LD url to https://<domain>/.",
+                    )
+
+    return CheckResult(
+        id="jsonld-valid",
+        category="D",
+        severity="warn",
+        status="pass",
+        auto_fixable=True,
+        evidence=f"{len(insp.jsonld_blocks)} valid JSON-LD block(s) found",
+    )
+
+
+def check_h1_single(ctx: PreflightContext) -> CheckResult:
+    pages_to_check: list[tuple[str, HTMLInspector]] = []
+    if ctx.site_dir:
+        for path, (_, insp) in ctx.get_local_html_pages().items():
+            pages_to_check.append((str(path.relative_to(ctx.site_dir)), insp))
+    elif ctx.url:
+        insp, err = ctx.get_primary_html()
+        if err == "TIMEOUT":
+            return CheckResult(
+                id="h1-single",
+                category="D",
+                severity="info",
+                status="unverified",
+                auto_fixable=False,
+                evidence="Timed out fetching homepage",
+            )
+        if insp is None:
+            return CheckResult(
+                id="h1-single",
+                category="D",
+                severity="info",
+                status="fail",
+                auto_fixable=False,
+                evidence=err or "Could not parse homepage HTML",
+            )
+        pages_to_check.append(("/", insp))
+
+    if not pages_to_check:
+        return CheckResult(
+            id="h1-single",
+            category="D",
+            severity="info",
+            status="fail",
+            auto_fixable=False,
+            evidence="No HTML pages found",
+        )
+
+    issues = [
+        f"{label}: found {insp.h1_count} <h1> tag(s)"
+        for label, insp in pages_to_check
+        if insp.h1_count != 1
+    ]
+    if issues:
+        return CheckResult(
+            id="h1-single",
+            category="D",
+            severity="info",
+            status="fail",
+            auto_fixable=False,
+            evidence="; ".join(issues[:3]),
+            fix_hint="Use exactly one <h1> per page for clear heading hierarchy.",
+        )
+
+    return CheckResult(
+        id="h1-single",
+        category="D",
+        severity="info",
+        status="pass",
+        auto_fixable=False,
+        evidence=f"All {len(pages_to_check)} page(s) have exactly one <h1>",
+    )
+
+
+def check_img_alt(ctx: PreflightContext) -> CheckResult:
+    pages_to_check: list[tuple[str, HTMLInspector]] = []
+    if ctx.site_dir:
+        for path, (_, insp) in ctx.get_local_html_pages().items():
+            pages_to_check.append((str(path.relative_to(ctx.site_dir)), insp))
+    elif ctx.url:
+        insp, err = ctx.get_primary_html()
+        if err == "TIMEOUT":
+            return CheckResult(
+                id="img-alt",
+                category="D",
+                severity="info",
+                status="unverified",
+                auto_fixable=True,
+                evidence="Timed out fetching homepage",
+            )
+        if insp is None:
+            return CheckResult(
+                id="img-alt",
+                category="D",
+                severity="info",
+                status="fail",
+                auto_fixable=True,
+                evidence=err or "Could not parse homepage HTML",
+            )
+        pages_to_check.append(("/", insp))
+
+    if not pages_to_check:
+        return CheckResult(
+            id="img-alt",
+            category="D",
+            severity="info",
+            status="skip",
+            auto_fixable=True,
+            evidence="No HTML pages found",
+        )
+
+    issues: list[str] = []
+    total_imgs = 0
+    for label, insp in pages_to_check:
+        for img in insp.images:
+            total_imgs += 1
+            src = img.get("src") or "<img?>"
+            if img.get("alt") is None:
+                issues.append(f"{label}: {src} missing alt")
+            if img.get("width") is None or img.get("height") is None:
+                issues.append(f"{label}: {src} missing width/height")
+
+    if issues:
+        return CheckResult(
+            id="img-alt",
+            category="D",
+            severity="info",
+            status="fail",
+            auto_fixable=True,
+            evidence="; ".join(issues[:3]),
+            fix_hint="Add alt, width, and height attributes to every <img> tag.",
+        )
+
+    return CheckResult(
+        id="img-alt",
+        category="D",
+        severity="info",
+        status="pass",
+        auto_fixable=True,
+        evidence=f"All {total_imgs} <img> element(s) have alt, width, and height",
+    )
+
+
+def check_broken_links(ctx: PreflightContext) -> CheckResult:
+    broken: list[str] = []
+    checked = 0
+
+    if ctx.site_dir:
+        for path, (_, insp) in ctx.get_local_html_pages().items():
+            rel_dir = path.parent
+            for href in insp.anchor_hrefs:
+                if href.startswith(("#", "mailto:", "tel:", "javascript:")):
+                    continue
+                parsed = urllib.parse.urlparse(href)
+                if parsed.scheme in {"http", "https"}:
+                    if not (ctx.domain and hosts_match(parsed.netloc, ctx.domain)):
+                        continue
+                    target_path = parsed.path or "/"
+                else:
+                    target_path = parsed.path
+                if not target_path:
+                    continue
+                checked += 1
+                clean_rel = target_path.lstrip("/")
+                if target_path.startswith("/"):
+                    candidate = ctx.site_dir / clean_rel
+                else:
+                    candidate = rel_dir / clean_rel
+                exists = (
+                    candidate.is_file()
+                    or (candidate / "index.html").is_file()
+                    or (candidate.with_suffix(".html")).is_file()
+                )
+                if not exists:
+                    broken.append(f"{path.relative_to(ctx.site_dir)} -> {href}")
+    elif ctx.url:
+        insp, err = ctx.get_primary_html()
+        if err == "TIMEOUT":
+            return CheckResult(
+                id="broken-links",
+                category="D",
+                severity="warn",
+                status="unverified",
+                auto_fixable=False,
+                evidence="Timed out fetching homepage",
+            )
+        if insp is None:
+            return CheckResult(
+                id="broken-links",
+                category="D",
+                severity="warn",
+                status="fail",
+                auto_fixable=False,
+                evidence=err or "Could not parse homepage HTML",
+            )
+        base_host = normalize_domain(None, ctx.url) or ""
+        for href in insp.anchor_hrefs[:20]:
+            if href.startswith(("#", "mailto:", "tel:", "javascript:")):
+                continue
+            full_url = urllib.parse.urljoin(f"{ctx.url}/", href)
+            parsed = urllib.parse.urlparse(full_url)
+            if parsed.scheme not in {"http", "https"} or not hosts_match(parsed.netloc, base_host):
+                continue
+            checked += 1
+            try:
+                status, _, _ = http_fetch(full_url, method="HEAD")
+                if status >= 400:
+                    broken.append(f"{href} -> HTTP {status}")
+            except BaseException as exc:  # noqa: BLE001
+                if is_timeout_error(exc):
+                    return CheckResult(
+                        id="broken-links",
+                        category="D",
+                        severity="warn",
+                        status="unverified",
+                        auto_fixable=False,
+                        evidence=f"Timed out checking internal link {href}",
+                    )
+                broken.append(f"{href} -> {exc}")
+    else:
+        return CheckResult(
+            id="broken-links",
+            category="D",
+            severity="warn",
+            status="skip",
+            auto_fixable=False,
+            evidence="No --repo or --url provided",
+        )
+
+    if broken:
+        return CheckResult(
+            id="broken-links",
+            category="D",
+            severity="warn",
+            status="fail",
+            auto_fixable=False,
+            evidence=f"Broken internal link(s): {'; '.join(broken[:3])}",
+            fix_hint="Fix or remove broken internal <a> href targets.",
+        )
+
+    return CheckResult(
+        id="broken-links",
+        category="D",
+        severity="warn",
+        status="pass",
+        auto_fixable=False,
+        evidence=f"Checked {checked} internal link(s), 0 broken",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Category F: Performance & Mobile (Lightweight)
+# ---------------------------------------------------------------------------
+
+
+def check_viewport(ctx: PreflightContext) -> CheckResult:
+    insp, err = ctx.get_primary_html()
+    if err == "TIMEOUT":
+        return CheckResult(
+            id="viewport",
+            category="F",
+            severity="warn",
+            status="unverified",
+            auto_fixable=True,
+            evidence="Timed out fetching homepage",
+        )
+    if insp is None:
+        return CheckResult(
+            id="viewport",
+            category="F",
+            severity="warn",
+            status="fail",
+            auto_fixable=True,
+            evidence=err or "Could not parse homepage HTML",
+        )
+    viewports = [v.strip() for v in insp.get_meta_by_name("viewport") if v.strip()]
+    if viewports and "width=device-width" in viewports[0].lower():
+        return CheckResult(
+            id="viewport",
+            category="F",
+            severity="warn",
+            status="pass",
+            auto_fixable=True,
+            evidence=f"viewport={viewports[0]}",
+        )
+    return CheckResult(
+        id="viewport",
+        category="F",
+        severity="warn",
+        status="fail",
+        auto_fixable=True,
+        evidence="Missing <meta name='viewport' content='width=device-width, initial-scale=1'>",
+        fix_hint="Add `<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">` to <head>.",
+    )
+
+
+def check_page_weight(ctx: PreflightContext) -> CheckResult:
+    html_limit = 200 * 1024
+    total_limit = 2 * 1024 * 1024
+
+    if ctx.site_dir:
+        index_path = ctx.site_dir / "index.html"
+        if not index_path.is_file():
+            return CheckResult(
+                id="page-weight",
+                category="F",
+                severity="info",
+                status="skip",
+                auto_fixable=False,
+                evidence="No index.html found in site directory",
+            )
+        html_bytes = index_path.stat().st_size
+        total_bytes = html_bytes
+        pages = ctx.get_local_html_pages()
+        insp = pages.get(index_path, (None, None))[1]
+        if insp is not None:
+            seen: set[Path] = set()
+            for ref in insp.asset_refs:
+                parsed = urllib.parse.urlparse(ref)
+                if parsed.scheme in {"http", "https"}:
+                    continue
+                asset_path = (ctx.site_dir / parsed.path.lstrip("/")).resolve()
+                if asset_path.is_file() and asset_path not in seen:
+                    seen.add(asset_path)
+                    total_bytes += asset_path.stat().st_size
+    elif ctx.url:
+        resp, err = ctx.get_live_home()
+        if err is not None:
+            return CheckResult(
+                id="page-weight",
+                category="F",
+                severity="info",
+                status="unverified" if is_timeout_error(err) else "fail",
+                auto_fixable=False,
+                evidence=f"Could not measure live page weight: {err}",
+            )
+        assert resp is not None
+        html_bytes = len(resp[2])
+        total_bytes = html_bytes
+    else:
+        return CheckResult(
+            id="page-weight",
+            category="F",
+            severity="info",
+            status="skip",
+            auto_fixable=False,
+            evidence="No --repo or --url provided",
+        )
+
+    if html_bytes > html_limit or total_bytes > total_limit:
+        return CheckResult(
+            id="page-weight",
+            category="F",
+            severity="info",
+            status="fail",
+            auto_fixable=False,
+            evidence=f"Homepage weight exceeds budget (HTML={html_bytes // 1024}KB, total={total_bytes // 1024}KB)",
+            fix_hint="Trim inline scripts/styles or compress large critical assets.",
+        )
+
+    return CheckResult(
+        id="page-weight",
+        category="F",
+        severity="info",
+        status="pass",
+        auto_fixable=False,
+        evidence=f"Homepage weight within budget (HTML={html_bytes / 1024:.1f}KB, total={total_bytes / 1024:.1f}KB)",
+    )
+
+
+def check_img_format(ctx: PreflightContext) -> CheckResult:
+    large_unoptimized: list[str] = []
+    threshold = 150 * 1024
+
+    if ctx.site_dir and ctx.site_dir.is_dir():
+        for root, dirs, files in os.walk(ctx.site_dir):
+            dirs[:] = [d for d in dirs if d not in {".git", "node_modules"}]
+            for fname in files:
+                fpath = Path(root) / fname
+                ext = fpath.suffix.lower()
+                if ext in {".png", ".jpg", ".jpeg", ".bmp", ".tiff"}:
+                    size = fpath.stat().st_size
+                    if size > threshold:
+                        rel = fpath.relative_to(ctx.site_dir)
+                        large_unoptimized.append(f"{rel} ({size // 1024}KB)")
+    elif ctx.url:
+        return CheckResult(
+            id="img-format",
+            category="F",
+            severity="info",
+            status="skip",
+            auto_fixable=False,
+            evidence="Skipped in --url-only mode (pass --repo to inspect image file sizes)",
+        )
+    else:
+        return CheckResult(
+            id="img-format",
+            category="F",
+            severity="info",
+            status="skip",
+            auto_fixable=False,
+            evidence="No --repo provided",
+        )
+
+    if large_unoptimized:
+        return CheckResult(
+            id="img-format",
+            category="F",
+            severity="info",
+            status="fail",
+            auto_fixable=False,
+            evidence=f"Large PNG/JPG >150KB (prefer WebP/AVIF or compress): {', '.join(large_unoptimized[:3])}",
+            fix_hint="Convert large raster images to WebP/AVIF or compress below 150KB.",
+        )
+
+    return CheckResult(
+        id="img-format",
+        category="F",
+        severity="info",
+        status="pass",
+        auto_fixable=False,
+        evidence="No oversized (>150KB) unoptimized raster images found",
+    )
+
+
+def check_compression(ctx: PreflightContext) -> CheckResult:
+    if not ctx.url:
+        return CheckResult(
+            id="compression",
+            category="F",
+            severity="info",
+            status="skip",
+            auto_fixable=False,
+            evidence="Skipped in --repo-only mode (Cloudflare edge applies gzip/brotli; verify with --url)",
+        )
+    req = urllib.request.Request(
+        f"{ctx.url}/",
+        method="HEAD",
+        headers={
+            "User-Agent": "ship-to-domain-preflight/1.0",
+            "Accept-Encoding": "gzip, deflate, br",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT_SECONDS) as resp:
+            enc = (resp.headers.get("Content-Encoding") or "").lower()
+    except urllib.error.HTTPError as err:
+        enc = (err.headers.get("Content-Encoding") if err.headers else "" or "").lower()
+    except BaseException as exc:  # noqa: BLE001
+        return CheckResult(
+            id="compression",
+            category="F",
+            severity="info",
+            status="unverified" if is_timeout_error(exc) else "fail",
+            auto_fixable=False,
+            evidence=f"Failed to check Content-Encoding: {exc}",
+        )
+
+    if any(alg in enc for alg in ("br", "gzip", "zstd")):
+        return CheckResult(
+            id="compression",
+            category="F",
+            severity="info",
+            status="pass",
+            auto_fixable=False,
+            evidence=f"Compression enabled (Content-Encoding: {enc})",
+        )
+    return CheckResult(
+        id="compression",
+        category="F",
+        severity="info",
+        status="fail",
+        auto_fixable=False,
+        evidence=f"No gzip/brotli Content-Encoding header returned (got: {enc or 'none'})",
+        fix_hint="Ensure Cloudflare proxy (orange cloud) is enabled for Brotli/gzip compression.",
+    )
+
+
 ALL_CHECKS: list[Callable[[PreflightContext], CheckResult]] = [
     # Category A: Domain & Transport
     check_dns_resolves,
@@ -1767,11 +2367,21 @@ ALL_CHECKS: list[Callable[[PreflightContext], CheckResult]] = [
     check_og_image,
     check_twitter_card,
     check_favicon,
+    # Category D: Structured Data & Content
+    check_jsonld_valid,
+    check_h1_single,
+    check_img_alt,
+    check_broken_links,
     # Category E: Security & Privacy
     check_secret_scan,
     check_security_headers,
     check_csp_present,
     check_mixed_content,
+    # Category F: Performance & Mobile
+    check_viewport,
+    check_page_weight,
+    check_img_format,
+    check_compression,
 ]
 
 
