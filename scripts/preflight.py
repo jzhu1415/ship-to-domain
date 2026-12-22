@@ -338,10 +338,13 @@ def http_fetch(
     timeout: int = NETWORK_TIMEOUT_SECONDS,
 ) -> tuple[int, dict[str, str], bytes]:
     """Fetch URL with stdlib urllib. Raises urllib.error/ssl/socket errors on failure."""
+    headers = {"User-Agent": "ship-to-domain-preflight/1.0"}
+    if method == "HEAD":
+        headers["Accept-Encoding"] = "gzip, deflate, br"
     req = urllib.request.Request(
         url,
         method=method,
-        headers={"User-Agent": "ship-to-domain-preflight/1.0"},
+        headers=headers,
     )
     if follow_redirects:
         opener = urllib.request.build_opener()
@@ -2304,19 +2307,9 @@ def check_compression(ctx: PreflightContext) -> CheckResult:
             auto_fixable=False,
             evidence="Skipped in --repo-only mode (Cloudflare edge applies gzip/brotli; verify with --url)",
         )
-    req = urllib.request.Request(
-        f"{ctx.url}/",
-        method="HEAD",
-        headers={
-            "User-Agent": "ship-to-domain-preflight/1.0",
-            "Accept-Encoding": "gzip, deflate, br",
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT_SECONDS) as resp:
-            enc = (resp.headers.get("Content-Encoding") or "").lower()
-    except urllib.error.HTTPError as err:
-        enc = (err.headers.get("Content-Encoding") if err.headers else "" or "").lower()
+        _, headers, _ = http_fetch(f"{ctx.url}/", method="HEAD")
+        enc = headers.get("content-encoding", "").lower()
     except BaseException as exc:  # noqa: BLE001
         return CheckResult(
             id="compression",
@@ -2466,7 +2459,284 @@ def format_table(report: dict[str, Any]) -> str:
         f"(blockers={s['blockers_failed']}, warns={s['warns_failed']}, info={s['infos_failed']}), "
         f"{s['unverified']} unverified, {s['skip']} skip"
     )
+    if report.get("fixed_actions"):
+        lines.append("")
+        lines.append("Auto-fixed in repo:")
+        for action in report["fixed_actions"]:
+            lines.append(f"  - {action}")
     return "\n".join(lines)
+
+
+def _page_url_for_file(site_dir: Path, html_file: Path, domain: str) -> str:
+    rel = html_file.relative_to(site_dir).as_posix()
+    if rel == "index.html":
+        return f"https://{domain}/"
+    if rel.endswith("/index.html"):
+        return f"https://{domain}/{rel[:-10]}"
+    return f"https://{domain}/{rel}"
+
+
+def auto_fix_repo(repo: Path, domain: str) -> list[str]:
+    """Apply safe, deterministic repo-only fixes inside site_dir. Returns list of actions."""
+    site_dir = resolve_site_dir(repo.resolve())
+    norm_domain = normalize_domain(domain, None)
+    if not norm_domain:
+        return []
+    apex = norm_domain[4:] if norm_domain.startswith("www.") else norm_domain
+    actions: list[str] = []
+
+    # 1. robots.txt
+    robots_path = site_dir / "robots.txt"
+    robots_ok = False
+    if robots_path.is_file():
+        rtext = robots_path.read_text(encoding="utf-8", errors="replace")
+        has_sitemap = any(
+            line.strip().lower().startswith("sitemap:")
+            and not is_preview_or_local_host(
+                urllib.parse.urlparse(line.split(":", 1)[1].strip()).netloc
+            )
+            for line in rtext.splitlines()
+        )
+        if not _robots_blocks_all(rtext) and has_sitemap:
+            robots_ok = True
+    if not robots_ok:
+        robots_path.write_text(
+            f"User-agent: *\nAllow: /\n\nSitemap: https://{norm_domain}/sitemap.xml\n",
+            encoding="utf-8",
+        )
+        actions.append("robots.txt: wrote Allow: / and Sitemap directive")
+
+    # 2. sitemap.xml
+    html_files = [
+        p
+        for p in sorted(site_dir.rglob("*.html"))
+        if not any(part in {"node_modules", ".git"} for part in p.relative_to(site_dir).parts)
+    ]
+    sitemap_path = site_dir / "sitemap.xml"
+    sitemap_ctx = PreflightContext(repo=repo, url=None, domain=norm_domain)
+    if check_sitemap_exists(sitemap_ctx).status != "pass":
+        urls = [_page_url_for_file(site_dir, f, norm_domain) for f in html_files] or [
+            f"https://{norm_domain}/"
+        ]
+        url_entries = "\n".join(f"  <url>\n    <loc>{u}</loc>\n  </url>" for u in urls)
+        sitemap_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            f"{url_entries}\n"
+            "</urlset>\n"
+        )
+        sitemap_path.write_text(sitemap_xml, encoding="utf-8")
+        actions.append(f"sitemap.xml: generated with {len(urls)} production URL(s)")
+
+    # 3. _headers
+    headers_path = site_dir / "_headers"
+    existing_headers = parse_cloudflare_headers(headers_path)
+    required_headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "X-Frame-Options": "DENY",
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+        "Content-Security-Policy-Report-Only": "default-src 'self'",
+    }
+    needs_headers = any(k.lower() not in existing_headers for k in required_headers) or (
+        "noindex" in existing_headers.get("x-robots-tag", "").lower()
+    )
+    if needs_headers:
+        merged = dict(existing_headers)
+        merged.pop("x-robots-tag", None)
+        lines = ["/*"]
+        written_lower: set[str] = set()
+        for k, v in required_headers.items():
+            val = merged.get(k.lower(), v)
+            lines.append(f"  {k}: {val}")
+            written_lower.add(k.lower())
+        for k_l, v in merged.items():
+            if k_l not in written_lower:
+                lines.append(f"  {k_l}: {v}")
+        headers_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        actions.append("_headers: configured security headers, HSTS, and CSP-Report-Only")
+
+    # 4. _redirects (www -> apex 301)
+    redirects_path = site_dir / "_redirects"
+    rules = parse_cloudflare_redirects(redirects_path)
+    has_www_rule = any(
+        (f"www.{apex}" in src and apex in dst and status in {301, 308})
+        or (apex in src and f"www.{apex}" in dst and status in {301, 308})
+        for src, dst, status in rules
+    )
+    if not has_www_rule:
+        prev = redirects_path.read_text(encoding="utf-8", errors="replace") if redirects_path.is_file() else ""
+        rule_line = f"https://www.{apex}/* https://{apex}/:splat 301\n"
+        if prev and not prev.endswith("\n"):
+            prev += "\n"
+        redirects_path.write_text(prev + rule_line, encoding="utf-8")
+        actions.append(f"_redirects: added 301 redirect www.{apex} -> {apex}")
+
+    # 5. favicon.svg & site.webmanifest
+    favicon_svg = site_dir / "favicon.svg"
+    if not any((site_dir / f).is_file() for f in ("favicon.ico", "favicon.svg", "favicon.png")):
+        favicon_svg.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+            '<rect width="32" height="32" rx="6" fill="#0f172a"/>'
+            '<path d="M16 7l7 16H9z" fill="#38bdf8"/></svg>\n',
+            encoding="utf-8",
+        )
+        actions.append("favicon.svg: created default SVG favicon")
+
+    manifest_path = site_dir / "site.webmanifest"
+    if not any(
+        (site_dir / f).is_file()
+        for f in ("site.webmanifest", "manifest.json", "manifest.webmanifest")
+    ):
+        manifest_path.write_text(
+            json.dumps({"name": norm_domain, "short_name": norm_domain, "start_url": "/", "display": "standalone"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        actions.append("site.webmanifest: created web app manifest")
+
+    # 6. HTML page fixes
+    for html_file in html_files:
+        orig = html_file.read_text(encoding="utf-8", errors="replace")
+        text = orig
+        rel = html_file.relative_to(site_dir).as_posix()
+        page_url = _page_url_for_file(site_dir, html_file, norm_domain)
+        insp = parse_html(text)
+
+        # Remove accidental noindex meta tag
+        new_text = re.sub(
+            r'<meta\b[^>]*name=["\'](?:robots|googlebot)["\'][^>]*content=["\'][^"\']*noindex[^"\']*["\'][^>]*>\s*',
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if new_text != text:
+            text = new_text
+            actions.append(f"{rel}: removed accidental noindex meta tag")
+
+        # Add lang="en" to <html> if missing
+        if not insp.html_lang:
+            new_text = re.sub(
+                r"<html\b(?![^>]*\blang=)",
+                '<html lang="en"',
+                text,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            if new_text != text:
+                text = new_text
+                actions.append(f"{rel}: added lang='en' to <html>")
+
+        # Upgrade http:// resource src/href to https:// (mixed-content)
+        new_text = re.sub(
+            r'(<(?:img|script|iframe|source|video|audio)\b[^>]*\bsrc=["\'])http://',
+            r"\1https://",
+            text,
+            flags=re.IGNORECASE,
+        )
+        new_text = re.sub(
+            r'(<link\b[^>]*\bhref=["\'])http://',
+            r"\1https://",
+            new_text,
+            flags=re.IGNORECASE,
+        )
+        if new_text != text:
+            text = new_text
+            actions.append(f"{rel}: upgraded http:// resource URLs to https://")
+
+        # Update or inject canonical
+        canonicals = insp.get_canonicals()
+        if canonicals:
+            new_text = re.sub(
+                r'(<link\b[^>]*\brel=["\']canonical["\'][^>]*\bhref=["\'])([^"\']*)(["\'])',
+                rf"\g<1>{page_url}\g<3>",
+                text,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            if new_text != text and (
+                is_preview_or_local_host(urllib.parse.urlparse(canonicals[0]).netloc)
+                or not hosts_match(urllib.parse.urlparse(canonicals[0]).netloc, norm_domain)
+            ):
+                text = new_text
+                actions.append(f"{rel}: updated canonical to {page_url}")
+
+        # Update og:url if pointing to preview/local
+        og_urls = insp.get_meta_by_property("og:url")
+        if og_urls and is_preview_or_local_host(urllib.parse.urlparse(og_urls[0]).netloc):
+            text = re.sub(
+                r'(<meta\b[^>]*\bproperty=["\']og:url["\'][^>]*\bcontent=["\'])([^"\']*)(["\'])',
+                rf"\g<1>{page_url}\g<3>",
+                text,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            actions.append(f"{rel}: updated og:url to {page_url}")
+
+        # Inject missing <head> tags before </head>
+        insp_after = parse_html(text)
+        head_additions: list[str] = []
+        if not insp_after.get_meta_by_name("viewport"):
+            head_additions.append('  <meta name="viewport" content="width=device-width, initial-scale=1">')
+        if not insp_after.get_canonicals():
+            head_additions.append(f'  <link rel="canonical" href="{page_url}">')
+        page_title = insp_after.title or norm_domain
+        if not insp_after.get_meta_by_property("og:title"):
+            head_additions.append(f'  <meta property="og:title" content="{page_title}">')
+        if not insp_after.get_meta_by_property("og:description"):
+            descs = insp_after.get_meta_by_name("description")
+            desc_val = descs[0] if descs else f"Official website for {norm_domain}."
+            head_additions.append(f'  <meta property="og:description" content="{desc_val}">')
+        if not insp_after.get_meta_by_property("og:image"):
+            head_additions.append(f'  <meta property="og:image" content="https://{norm_domain}/og.png">')
+        if not insp_after.get_meta_by_property("og:url"):
+            head_additions.append(f'  <meta property="og:url" content="{page_url}">')
+        if not insp_after.get_meta_by_name("twitter:card"):
+            head_additions.append('  <meta name="twitter:card" content="summary_large_image">')
+        if not any("icon" in link.get("rel", "").lower().split() for link in insp_after.links):
+            head_additions.append('  <link rel="icon" href="/favicon.svg" type="image/svg+xml">')
+        if not any("manifest" in link.get("rel", "").lower().split() for link in insp_after.links):
+            head_additions.append('  <link rel="manifest" href="/site.webmanifest">')
+
+        # Fix invalid or missing JSON-LD on homepage
+        if rel == "index.html":
+            jsonld_invalid = False
+            if not insp_after.jsonld_blocks:
+                jsonld_invalid = True
+            else:
+                try:
+                    json.loads(insp_after.jsonld_blocks[0])
+                except json.JSONDecodeError:
+                    jsonld_invalid = True
+                    text = re.sub(
+                        r'<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>.*?</script>\s*',
+                        "",
+                        text,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+            if jsonld_invalid:
+                ld_json = json.dumps(
+                    {
+                        "@context": "https://schema.org",
+                        "@type": "WebSite",
+                        "name": page_title,
+                        "url": page_url,
+                    },
+                    indent=2,
+                )
+                head_additions.append(
+                    f'  <script type="application/ld+json">\n{ld_json}\n  </script>'
+                )
+                actions.append(f"{rel}: added valid JSON-LD WebSite block")
+
+        if head_additions and "</head>" in text.lower():
+            snippet = "\n".join(head_additions) + "\n</head>"
+            text = re.sub(r"</head>", snippet, text, count=1, flags=re.IGNORECASE)
+            actions.append(f"{rel}: injected {len(head_additions)} missing <head> tag(s)")
+
+        if text != orig:
+            html_file.write_text(text, encoding="utf-8")
+
+    return actions
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -2477,6 +2747,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--url", type=str, help="Live HTTPS URL to inspect")
     parser.add_argument("--domain", type=str, help="Target production domain (e.g. example.com)")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="Auto-fix safe repo-level issues (requires --repo and --domain) and re-verify",
+    )
 
     try:
         args = parser.parse_args(argv)
@@ -2491,6 +2766,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Error: --repo path does not exist: {args.repo}", file=sys.stderr)
         return 2
 
+    if args.fix and (not args.repo or not args.domain):
+        print("Error: --fix requires both --repo and --domain.", file=sys.stderr)
+        return 2
+
     if args.url:
         parsed = urllib.parse.urlparse(args.url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -2498,7 +2777,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 2
 
     try:
+        fixed_actions: list[str] = []
+        if args.fix:
+            fixed_actions = auto_fix_repo(repo=args.repo, domain=args.domain)
         report = run_preflight(repo=args.repo, url=args.url, domain=args.domain)
+        if args.fix:
+            report["fixed_actions"] = fixed_actions
     except BaseException as exc:  # noqa: BLE001
         print(f"Internal preflight error: {exc}", file=sys.stderr)
         return 2

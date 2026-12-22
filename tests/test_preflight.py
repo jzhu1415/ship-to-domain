@@ -165,6 +165,7 @@ class TestNetworkAndIsolation(unittest.TestCase):
             "x-frame-options": "DENY",
             "strict-transport-security": "max-age=31536000; includeSubDomains",
             "content-security-policy": "default-src 'self'",
+            "content-encoding": "br",
         }
 
         def fake_http_fetch(url: str, *, follow_redirects: bool = True, method: str = "GET", timeout: int = 10):
@@ -193,7 +194,14 @@ class TestNetworkAndIsolation(unittest.TestCase):
 
         checks = by_id(report)
         self.assertTrue(report["launch_ready"])
-        for cid in ("dns-resolves", "https-ok", "http-redirect", "www-canonical-host", "hsts"):
+        for cid in (
+            "dns-resolves",
+            "https-ok",
+            "http-redirect",
+            "www-canonical-host",
+            "hsts",
+            "compression",
+        ):
             self.assertEqual(checks[cid]["status"], "pass", f"{cid}: {checks[cid]}")
 
     def test_timeout_marks_unverified_not_pass(self) -> None:
@@ -291,6 +299,76 @@ class TestSecretScanRegression(unittest.TestCase):
         )
         self.assertEqual(res["status"], "fail")
         self.assertIn("JWT Token", res["evidence"])
+
+
+class TestAutoFix(unittest.TestCase):
+    def test_fix_repairs_repo_issues_and_re_verifies(self) -> None:
+        import shutil
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="preflight_fix_"))
+        try:
+            shutil.copytree(BROKEN_SITE, tmp / "site")
+            site = tmp / "site"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(PREFLIGHT_SCRIPT),
+                    "--repo",
+                    str(site),
+                    "--domain",
+                    "example.com",
+                    "--fix",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            # secret-scan is still a blocker (human must rotate/remove)
+            self.assertEqual(proc.returncode, 1)
+            data = json.loads(proc.stdout)
+            self.assertTrue(len(data.get("fixed_actions", [])) >= 5)
+
+            checks = by_id(data)
+            for fixed_id in (
+                "robots-exists",
+                "robots-sitemap-line",
+                "sitemap-exists",
+                "canonical",
+                "noindex-accident",
+                "lang-attr",
+                "og-tags",
+                "twitter-card",
+                "favicon",
+                "jsonld-valid",
+                "security-headers",
+                "hsts",
+                "csp-present",
+                "mixed-content",
+                "www-canonical-host",
+                "viewport",
+            ):
+                with self.subTest(fixed_id=fixed_id):
+                    self.assertEqual(
+                        checks[fixed_id]["status"],
+                        "pass",
+                        f"Expected {fixed_id} to pass after --fix, got {checks[fixed_id]}",
+                    )
+
+            # Non-auto-fixable secret-scan must still fail
+            self.assertEqual(checks["secret-scan"]["status"], "fail")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_fix_requires_repo_and_domain_exit_2(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(PREFLIGHT_SCRIPT), "--repo", str(GOOD_SITE), "--fix"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
 
 
 if __name__ == "__main__":
