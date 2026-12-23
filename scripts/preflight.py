@@ -629,6 +629,38 @@ def check_http_redirect(ctx: PreflightContext) -> CheckResult:
         )
 
 
+TWO_PART_PUBLIC_SUFFIXES = {
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "com.au",
+    "net.au",
+    "co.jp",
+    "ne.jp",
+    "com.cn",
+    "net.cn",
+    "org.cn",
+    "com.tw",
+    "com.hk",
+    "com.sg",
+    "my.id",
+    "co.id",
+    "web.id",
+    "com.br",
+    "co.in",
+}
+
+
+def _is_subdomain(host: str) -> bool:
+    base = host[4:] if host.startswith("www.") else host
+    labels = [p for p in base.split(".") if p]
+    if len(labels) >= 4:
+        return True
+    if len(labels) == 3:
+        return ".".join(labels[-2:]) not in TWO_PART_PUBLIC_SUFFIXES
+    return False
+
+
 def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
     if ctx.url:
         parsed = urllib.parse.urlparse(ctx.url)
@@ -642,33 +674,21 @@ def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
                 auto_fixable=True,
                 evidence=f"Skipped www check for local host {host}",
             )
+        if _is_subdomain(host):
+            return CheckResult(
+                id="www-canonical-host",
+                category="A",
+                severity="warn",
+                status="skip",
+                auto_fixable=False,
+                evidence=f"Skipped www canonical check for subdomain {host}",
+            )
         apex = host[4:] if host.startswith("www.") else host
         www = f"www.{apex}"
         scheme = parsed.scheme or "https"
         port_suffix = f":{parsed.port}" if parsed.port else ""
         try:
             s_apex, h_apex, _ = http_fetch(f"{scheme}://{apex}{port_suffix}/", follow_redirects=False)
-            s_www, h_www, _ = http_fetch(f"{scheme}://{www}{port_suffix}/", follow_redirects=False)
-            apex_redirects = s_apex in {301, 308} and www in h_apex.get("location", "")
-            www_redirects = s_www in {301, 308} and apex in h_www.get("location", "")
-            if (s_apex == 200 and www_redirects) or (s_www == 200 and apex_redirects):
-                return CheckResult(
-                    id="www-canonical-host",
-                    category="A",
-                    severity="warn",
-                    status="pass",
-                    auto_fixable=True,
-                    evidence=f"{apex} -> {s_apex}, {www} -> {s_www} (single canonical host)",
-                )
-            return CheckResult(
-                id="www-canonical-host",
-                category="A",
-                severity="warn",
-                status="fail",
-                auto_fixable=True,
-                evidence=f"Both hosts do not consolidate via 301/308: {apex}={s_apex}, {www}={s_www}",
-                fix_hint="Add a Cloudflare Redirect Rule or _redirects rule: https://www.<domain>/* https://<domain>/:splat 301",
-            )
         except BaseException as exc:  # noqa: BLE001
             status_val = "unverified" if is_timeout_error(exc) else "fail"
             return CheckResult(
@@ -677,11 +697,71 @@ def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
                 severity="warn",
                 status=status_val,
                 auto_fixable=True,
-                evidence=f"Failed to verify www vs apex canonical host: {exc}",
-                fix_hint="Ensure both apex and www DNS records exist and one 301-redirects to the other.",
+                evidence=f"Failed to reach {apex}: {exc}",
+                fix_hint="Ensure apex DNS record is configured.",
             )
 
+        try:
+            s_www, h_www, _ = http_fetch(f"{scheme}://{www}{port_suffix}/", follow_redirects=False)
+        except BaseException as exc:  # noqa: BLE001
+            if is_timeout_error(exc):
+                return CheckResult(
+                    id="www-canonical-host",
+                    category="A",
+                    severity="warn",
+                    status="unverified",
+                    auto_fixable=True,
+                    evidence=f"Timed out checking {www}: {exc}",
+                )
+            if s_apex == 200:
+                return CheckResult(
+                    id="www-canonical-host",
+                    category="A",
+                    severity="warn",
+                    status="pass",
+                    auto_fixable=True,
+                    evidence=f"{apex} -> {s_apex}, {www} unreachable (no duplicate host)",
+                )
+            return CheckResult(
+                id="www-canonical-host",
+                category="A",
+                severity="warn",
+                status="fail",
+                auto_fixable=True,
+                evidence=f"{apex} -> {s_apex}, {www} failed: {exc}",
+            )
+
+        apex_redirects = s_apex in {301, 308} and www in h_apex.get("location", "")
+        www_redirects = s_www in {301, 308} and apex in h_www.get("location", "")
+        if (s_apex == 200 and www_redirects) or (s_www == 200 and apex_redirects):
+            return CheckResult(
+                id="www-canonical-host",
+                category="A",
+                severity="warn",
+                status="pass",
+                auto_fixable=True,
+                evidence=f"{apex} -> {s_apex}, {www} -> {s_www} (single canonical host)",
+            )
+        return CheckResult(
+            id="www-canonical-host",
+            category="A",
+            severity="warn",
+            status="fail",
+            auto_fixable=True,
+            evidence=f"Both hosts do not consolidate via 301/308: {apex}={s_apex}, {www}={s_www}",
+            fix_hint="Add a Cloudflare Redirect Rule or _redirects rule: https://www.<domain>/* https://<domain>/:splat 301",
+        )
+
     if ctx.site_dir and ctx.domain:
+        if _is_subdomain(ctx.domain):
+            return CheckResult(
+                id="www-canonical-host",
+                category="A",
+                severity="warn",
+                status="skip",
+                auto_fixable=False,
+                evidence=f"Skipped www canonical check for subdomain {ctx.domain}",
+            )
         apex = ctx.domain[4:] if ctx.domain.startswith("www.") else ctx.domain
         rules = parse_cloudflare_redirects(ctx.site_dir / "_redirects")
         has_www_redirect = any(
@@ -1569,6 +1649,17 @@ def check_favicon(ctx: PreflightContext) -> CheckResult:
 # ---------------------------------------------------------------------------
 
 
+FALLBACK_SECRET_PATTERN = re.compile(
+    r"(?:\|\||\?\?)\s*([\"'])([A-Za-z0-9_./+=~-]{16,})\1"
+)
+CONCAT_SECRET_PATTERN = re.compile(
+    r"""(?ix)
+    \b(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?token|auth[_-]?token|secret|token)\b
+    \s*[:=]\s*["'][A-Za-z0-9_-]{2,8}["']\s*\+\s*["']([A-Za-z0-9_./+=~-]{12,})["']
+    """
+)
+
+
 def _scan_text_for_secrets(
     content: str, location: str, *, high_confidence_only: bool = False
 ) -> list[str]:
@@ -1583,6 +1674,18 @@ def _scan_text_for_secrets(
         val = match.group(1)
         if not PLACEHOLDER_SECRET_RE.search(val):
             hits.append(f"Bearer Token in {location}")
+            break
+    for match in FALLBACK_SECRET_PATTERN.finditer(content):
+        val = match.group(2)
+        if not PLACEHOLDER_SECRET_RE.search(val) and not val.startswith(
+            ("pk_live_", "pk_test_", "http://", "https://")
+        ):
+            hits.append(f"Fallback Secret Literal in {location}")
+            break
+    for match in CONCAT_SECRET_PATTERN.finditer(content):
+        val = match.group(1)
+        if not PLACEHOLDER_SECRET_RE.search(val):
+            hits.append(f"Concatenated Secret Literal in {location}")
             break
     for match in GENERIC_SECRET_PATTERN.finditer(content):
         val = match.group(2) or match.group(3) or ""
@@ -1676,6 +1779,8 @@ def check_secret_scan(ctx: PreflightContext) -> CheckResult:
         )
 
     evidence = "No exposed .env files or secret key patterns detected"
+    if ctx.url and not ctx.repo:
+        evidence += " (live homepage HTML only)"
     if info_notes:
         evidence += f" (info: exempted template env file(s): {', '.join(info_notes[:3])})"
 
@@ -1730,6 +1835,11 @@ def check_security_headers(ctx: PreflightContext) -> CheckResult:
         missing.append("X-Frame-Options or CSP frame-ancestors")
 
     if missing:
+        hint = (
+            "Add X-Content-Type-Options, Referrer-Policy, and X-Frame-Options in your host response headers (Cloudflare _headers or vercel.json)."
+            if ctx.url and not ctx.site_dir
+            else "Add X-Content-Type-Options, Referrer-Policy, and X-Frame-Options to Cloudflare _headers."
+        )
         return CheckResult(
             id="security-headers",
             category="E",
@@ -1737,7 +1847,7 @@ def check_security_headers(ctx: PreflightContext) -> CheckResult:
             status="fail",
             auto_fixable=True,
             evidence=f"Missing in {source}: {', '.join(missing)}",
-            fix_hint="Add X-Content-Type-Options, Referrer-Policy, and X-Frame-Options to Cloudflare _headers.",
+            fix_hint=hint,
         )
 
     return CheckResult(
@@ -2275,6 +2385,25 @@ def check_page_weight(ctx: PreflightContext) -> CheckResult:
         assert resp is not None
         html_bytes = len(resp[2])
         total_bytes = html_bytes
+        insp = parse_html(resp[2].decode("utf-8", errors="replace"))
+        base_host = normalize_domain(None, ctx.url) or ""
+        measured_assets = 0
+        seen_urls: set[str] = set()
+        for ref in insp.asset_refs[:10]:
+            full_url = urllib.parse.urljoin(f"{ctx.url}/", ref)
+            parsed = urllib.parse.urlparse(full_url)
+            if parsed.scheme not in {"http", "https"} or not hosts_match(parsed.netloc, base_host):
+                continue
+            if full_url in seen_urls:
+                continue
+            seen_urls.add(full_url)
+            try:
+                status, hdrs, _ = http_fetch(full_url, method="HEAD")
+                if status < 400 and hdrs.get("content-length", "").isdigit():
+                    total_bytes += int(hdrs["content-length"])
+                    measured_assets += 1
+            except BaseException:  # noqa: BLE001
+                continue
     else:
         return CheckResult(
             id="page-weight",

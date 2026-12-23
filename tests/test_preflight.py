@@ -683,5 +683,69 @@ class TestPhase3Regressions(unittest.TestCase):
             shutil.rmtree(site, ignore_errors=True)
 
 
+class TestPhase4Regressions(unittest.TestCase):
+    def test_p1_subdomain_skips_www_and_unreachable_www_passes(self) -> None:
+        import urllib.error
+
+        # Subdomain (game.naiwa.my.id) should skip www-canonical-host
+        ctx_sub = preflight.PreflightContext(repo=None, url="https://game.naiwa.my.id", domain=None)
+        res_sub = preflight.check_www_canonical_host(ctx_sub)
+        self.assertEqual(res_sub.status, "skip")
+
+        # Apex where www.<apex> is unreachable (connection error) and apex=200 should pass
+        def fake_fetch(url: str, *, follow_redirects: bool = True, method: str = "GET", timeout: int = 10):
+            if url == "https://naiwa.my.id/":
+                return 200, {}, b"ok"
+            raise urllib.error.URLError("Name or service not known")
+
+        ctx_apex = preflight.PreflightContext(repo=None, url="https://naiwa.my.id", domain=None)
+        with patch.object(preflight, "http_fetch", side_effect=fake_fetch):
+            res_apex = preflight.check_www_canonical_host(ctx_apex)
+        self.assertEqual(res_apex.status, "pass")
+
+    def test_p2_live_page_weight_includes_same_origin_assets(self) -> None:
+        html_doc = (
+            b'<html><head><link rel="stylesheet" href="/app.css"></head>'
+            b'<body><script src="/bundle.js"></script></body></html>'
+        )
+
+        def fake_fetch(url: str, *, follow_redirects: bool = True, method: str = "GET", timeout: int = 10):
+            if url == "https://example.com/":
+                return 200, {}, html_doc
+            if url == "https://example.com/app.css" and method == "HEAD":
+                return 200, {"content-length": "200000"}, b""
+            if url == "https://example.com/bundle.js" and method == "HEAD":
+                return 200, {"content-length": "2000000"}, b""
+            return 404, {}, b""
+
+        ctx = preflight.PreflightContext(repo=None, url="https://example.com", domain=None)
+        with patch.object(preflight, "http_fetch", side_effect=fake_fetch):
+            res = preflight.check_page_weight(ctx)
+        self.assertEqual(res.status, "fail")
+        self.assertIn("exceeds budget", res.evidence)
+
+    def test_p2_secret_scan_fallback_and_concatenation(self) -> None:
+        import shutil
+        import tempfile
+
+        cases = [
+            ("or_fallback", 'const k = process.env.API_KEY || "9f8e7d6c5b4a3210fedcba987654";\n'),
+            ("nullish_fallback", 'const k = env.TOKEN ?? "9f8e7d6c5b4a3210fedcba987654";\n'),
+            ("concat", 'const api_key = "sk-" + "9f8e7d6c5b4a3210fedcba987654";\n'),
+        ]
+        for label, snippet in cases:
+            with self.subTest(label=label):
+                tmp = Path(tempfile.mkdtemp(prefix="preflight_p4_"))
+                try:
+                    (tmp / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+                    (tmp / "app.js").write_text(snippet, encoding="utf-8")
+                    res = by_id(preflight.run_preflight(repo=tmp, domain="example.com"))[
+                        "secret-scan"
+                    ]
+                    self.assertEqual(res["status"], "fail", f"{label} missed: {res}")
+                finally:
+                    shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
