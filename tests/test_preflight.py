@@ -595,9 +595,92 @@ class TestPhase2Regressions(unittest.TestCase):
                 any("og:image placeholder" in a for a in actions),
                 f"Expected og:image placeholder note in {actions}",
             )
+            self.assertTrue(
+                any("index.html: skipped (symlink" in a for a in actions),
+                f"Expected index.html symlink skip note in {actions}",
+            )
         finally:
             shutil.rmtree(site, ignore_errors=True)
             shutil.rmtree(outside_dir, ignore_errors=True)
+
+
+class TestPhase3Regressions(unittest.TestCase):
+    def _make_site(self, files: dict[str, str]) -> Path:
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="preflight_p3_"))
+        for name, content in files.items():
+            target = tmp / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        return tmp
+
+    def test_p1_code_references_not_flagged_while_unquoted_secret_caught(self) -> None:
+        import shutil
+
+        safe_refs = [
+            "const api_key = process.env.API_KEY;\n",
+            "const api_key = import.meta.env.VITE_API_KEY;\n",
+            "const api_key = config.secretValue;\n",
+            "const api_key = window.__ENV__.TOKEN;\n",
+            "const api_key = getApiKeyFromVault();\n",
+        ]
+        for snippet in safe_refs:
+            with self.subTest(snippet=snippet.strip()):
+                site = self._make_site(
+                    {"index.html": "<html><body>ok</body></html>", "app.js": snippet}
+                )
+                try:
+                    res = by_id(preflight.run_preflight(repo=site, domain="example.com"))[
+                        "secret-scan"
+                    ]
+                    self.assertEqual(res["status"], "pass", f"False positive on {snippet}: {res}")
+                finally:
+                    shutil.rmtree(site, ignore_errors=True)
+
+        # Unquoted real secret must still fail
+        site_real = self._make_site(
+            {
+                "index.html": "<html><body>ok</body></html>",
+                "config.txt": "api_key=9f8e7d6c5b4a3210fedcba987654\n",
+            }
+        )
+        try:
+            res_real = by_id(preflight.run_preflight(repo=site_real, domain="example.com"))[
+                "secret-scan"
+            ]
+            self.assertEqual(res_real["status"], "fail")
+        finally:
+            shutil.rmtree(site_real, ignore_errors=True)
+
+    def test_p2_wrong_domain_sitemap_ja_lang_and_headers_blank_line(self) -> None:
+        import shutil
+
+        site = self._make_site(
+            {
+                "index.html": "<html><head><title>東京の天気</title></head><body><h1>こんにちは</h1></body></html>",
+                "robots.txt": "User-agent: *\nAllow: /\nSitemap: https://old.example.org/sitemap.xml\n",
+                "_headers": "/api/*\n  Cache-Control: no-store\n",
+            }
+        )
+        try:
+            pre = by_id(preflight.run_preflight(repo=site, domain="example.com"))
+            self.assertEqual(pre["robots-sitemap-line"]["status"], "fail")
+
+            actions = preflight.auto_fix_repo(site, "example.com")
+            self.assertTrue(any("updated Sitemap" in a for a in actions))
+            self.assertIn(
+                "Sitemap: https://example.com/sitemap.xml",
+                (site / "robots.txt").read_text(encoding="utf-8"),
+            )
+
+            insp = preflight.parse_html((site / "index.html").read_text(encoding="utf-8"))
+            self.assertEqual(insp.html_lang, "ja")
+
+            headers_out = (site / "_headers").read_text(encoding="utf-8")
+            self.assertIn("\n\n/api/*", headers_out)
+        finally:
+            shutil.rmtree(site, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -903,6 +903,16 @@ def check_robots_sitemap_line(ctx: PreflightContext) -> CheckResult:
                 evidence=f"robots.txt Sitemap points to preview/local host: {sm}",
                 fix_hint="Update Sitemap URL in robots.txt to your production HTTPS domain.",
             )
+        if ctx.domain and parsed.netloc and not hosts_match(parsed.netloc, ctx.domain):
+            return CheckResult(
+                id="robots-sitemap-line",
+                category="B",
+                severity="warn",
+                status="fail",
+                auto_fixable=True,
+                evidence=f"robots.txt Sitemap host ({parsed.netloc}) does not match {ctx.domain}",
+                fix_hint=f"Update Sitemap URL in robots.txt to https://{ctx.domain}/sitemap.xml.",
+            )
     return CheckResult(
         id="robots-sitemap-line",
         category="B",
@@ -1580,6 +1590,16 @@ def _scan_text_for_secrets(
             continue
         if val.startswith(("pk_live_", "pk_test_", "http://", "https://")):
             continue
+        if match.group(3) is not None:
+            # Unquoted value: exclude function calls (e.g. getApiKeyFromVault()),
+            # dotted identifier chains (e.g. process.env.API_KEY, config.secretValue),
+            # and pure-alpha identifiers without digits/symbols.
+            if content[match.end() : match.end() + 1] == "(":
+                continue
+            if re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+", val):
+                continue
+            if re.fullmatch(r"[A-Za-z]+", val):
+                continue
         hits.append(f"Generic Secret Assignment in {location}")
         break
     return hits
@@ -2532,9 +2552,13 @@ def _is_safe_target(path: Path, site_dir: Path) -> bool:
 
 
 def _infer_html_lang(html_text: str) -> str:
-    # Strip tags to inspect visible text / title for CJK characters
+    # Strip tags to inspect visible text / title for Japanese Kana or CJK characters
     visible = re.sub(r"<[^>]+>", " ", html_text)
-    return "zh-CN" if re.search(r"[\u4e00-\u9fff]", visible) else "en"
+    if re.search(r"[\u3040-\u30ff]", visible):
+        return "ja"
+    if re.search(r"[\u4e00-\u9fff]", visible):
+        return "zh-CN"
+    return "en"
 
 
 def auto_fix_repo(repo: Path, domain: str) -> list[str]:
@@ -2572,10 +2596,13 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
         for line in new_rtext.splitlines():
             if line.strip().lower().startswith("sitemap:"):
                 sm_url = line.split(":", 1)[1].strip()
-                if is_preview_or_local_host(urllib.parse.urlparse(sm_url).netloc):
+                sm_host = urllib.parse.urlparse(sm_url).netloc
+                if is_preview_or_local_host(sm_host) or (
+                    sm_host and not hosts_match(sm_host, norm_domain)
+                ):
                     updated_lines.append(sitemap_line)
                     has_valid_sitemap = True
-                    actions.append(f"robots.txt: updated preview Sitemap to {sitemap_line}")
+                    actions.append(f"robots.txt: updated Sitemap to {sitemap_line}")
                     continue
                 has_valid_sitemap = True
             updated_lines.append(line)
@@ -2588,13 +2615,15 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
         if merged_rtext != rtext:
             robots_path.write_text(merged_rtext, encoding="utf-8")
 
-    # 2. sitemap.xml (skip symlinks; exclude 404.html, admin*, and non-indexable pages)
-    html_files = [
-        p
-        for p in sorted(site_dir.rglob("*.html"))
-        if _is_safe_target(p, site_dir)
-        and not any(part in {"node_modules", ".git"} for part in p.relative_to(site_dir).parts)
-    ]
+    # 2. sitemap.xml (skip symlinks with explicit note; exclude 404.html, admin*, and non-indexable pages)
+    html_files: list[Path] = []
+    for p in sorted(site_dir.rglob("*.html")):
+        if any(part in {"node_modules", ".git"} for part in p.relative_to(site_dir).parts):
+            continue
+        if not _is_safe_target(p, site_dir):
+            actions.append(f"{p.relative_to(site_dir).as_posix()}: skipped (symlink or outside site_dir)")
+            continue
+        html_files.append(p)
     sitemap_path = site_dir / "sitemap.xml"
     sitemap_ctx = PreflightContext(repo=repo, url=None, domain=norm_domain)
     if not _is_safe_target(sitemap_path, site_dir):
@@ -2680,7 +2709,9 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
             actions.append("_headers: skipped (symlink or outside site_dir)")
         else:
             out_lines: list[str] = []
-            for sec_path, sec_lines in sections:
+            for idx_sec, (sec_path, sec_lines) in enumerate(sections):
+                if idx_sec > 0 and out_lines and out_lines[-1].strip():
+                    out_lines.append("")
                 out_lines.append(sec_path)
                 out_lines.extend(sec_lines)
             headers_path.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
