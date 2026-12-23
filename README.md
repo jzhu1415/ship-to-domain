@@ -57,6 +57,7 @@ To stay focused and fast, `ship-to-domain` intentionally excludes: legal/complia
 python3 -m unittest discover -s tests -v
 ```
 
-## License
+## License / 许可证
 
-[MIT](LICENSE)
+Source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE) (`Copyright (c) 2026 naiwa67`). Free for personal use, study, and modification; commercial use is not permitted.  
+本项目为 **source-available**（非 OSI 开源），采用 [PolyForm Noncommercial License 1.0.0](LICENSE)（`Copyright (c) 2026 naiwa67`）：允许自用、学习与修改，禁止用于商业用途或售卖。
