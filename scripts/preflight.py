@@ -154,7 +154,7 @@ class HTMLInspector(html.parser.HTMLParser):
             self.links.append(attr_map)
             rel = attr_map.get("rel", "").lower()
             href = attr_map.get("href", "")
-            if "stylesheet" in rel and href:
+            if ("stylesheet" in rel or "modulepreload" in rel) and href:
                 self.asset_refs.append(href)
             if href.startswith("http://") and any(
                 r in rel for r in ("stylesheet", "icon", "preload", "manifest")
@@ -1649,6 +1649,13 @@ def check_favicon(ctx: PreflightContext) -> CheckResult:
 # ---------------------------------------------------------------------------
 
 
+UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+LOWERCASE_SLUG_RE = re.compile(r"^[a-z0-9]+(?:[-_][a-z0-9]+)+$")
+SECRET_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:api[_-]?key|apikey|secret|token|auth|password|passwd|credential|bearer|private[_-]?key|env)\b"
+)
 FALLBACK_SECRET_PATTERN = re.compile(
     r"(?:\|\||\?\?)\s*([\"'])([A-Za-z0-9_./+=~-]{16,})\1"
 )
@@ -1658,6 +1665,25 @@ CONCAT_SECRET_PATTERN = re.compile(
     \s*[:=]\s*["'][A-Za-z0-9_-]{2,8}["']\s*\+\s*["']([A-Za-z0-9_./+=~-]{12,})["']
     """
 )
+KNOWN_PREFIX_CONCAT_PATTERN = re.compile(
+    r"""(?ix)
+    (["'])(?:sk[-_]|gh[pousr]_|github_pat_|AKIA|AIza|xox[baprs]-|eyJ)[A-Za-z0-9_-]*\1
+    \s*\+\s*
+    (["'])([A-Za-z0-9_./+=~-]{12,})\2
+    """
+)
+
+
+def _is_plausible_secret_literal(val: str, line_ctx: str) -> bool:
+    if not val or PLACEHOLDER_SECRET_RE.search(val):
+        return False
+    if val.startswith(("pk_live_", "pk_test_", "http://", "https://")):
+        return False
+    if UUID_RE.match(val) or LOWERCASE_SLUG_RE.match(val):
+        return False
+    has_secret_ctx = bool(SECRET_CONTEXT_RE.search(line_ctx))
+    has_mixed_entropy = bool(re.search(r"[0-9]", val) and re.search(r"[A-Za-z]", val))
+    return has_secret_ctx and has_mixed_entropy
 
 
 def _scan_text_for_secrets(
@@ -1677,13 +1703,19 @@ def _scan_text_for_secrets(
             break
     for match in FALLBACK_SECRET_PATTERN.finditer(content):
         val = match.group(2)
-        if not PLACEHOLDER_SECRET_RE.search(val) and not val.startswith(
-            ("pk_live_", "pk_test_", "http://", "https://")
-        ):
+        line_start = content.rfind("\n", 0, match.start()) + 1
+        line_end = content.find("\n", match.end())
+        line_ctx = content[line_start : len(content) if line_end == -1 else line_end]
+        if _is_plausible_secret_literal(val, line_ctx):
             hits.append(f"Fallback Secret Literal in {location}")
             break
     for match in CONCAT_SECRET_PATTERN.finditer(content):
         val = match.group(1)
+        if not PLACEHOLDER_SECRET_RE.search(val):
+            hits.append(f"Concatenated Secret Literal in {location}")
+            break
+    for match in KNOWN_PREFIX_CONCAT_PATTERN.finditer(content):
+        val = match.group(3)
         if not PLACEHOLDER_SECRET_RE.search(val):
             hits.append(f"Concatenated Secret Literal in {location}")
             break
@@ -1899,6 +1931,11 @@ def check_csp_present(ctx: PreflightContext) -> CheckResult:
             auto_fixable=True,
             evidence="Content-Security-Policy header configured",
         )
+    csp_hint = (
+        "Start with Content-Security-Policy-Report-Only in your host response headers (Cloudflare _headers or vercel.json) before enforcing."
+        if ctx.url and not ctx.site_dir
+        else "Start with Content-Security-Policy-Report-Only in _headers before enforcing."
+    )
     return CheckResult(
         id="csp-present",
         category="E",
@@ -1906,7 +1943,7 @@ def check_csp_present(ctx: PreflightContext) -> CheckResult:
         status="fail",
         auto_fixable=True,
         evidence="No Content-Security-Policy header configured",
-        fix_hint="Start with Content-Security-Policy-Report-Only in _headers before enforcing.",
+        fix_hint=csp_hint,
     )
 
 
@@ -2346,6 +2383,8 @@ def check_page_weight(ctx: PreflightContext) -> CheckResult:
     html_limit = 200 * 1024
     total_limit = 2 * 1024 * 1024
 
+    measured_assets: Optional[int] = None
+    unmeasured_assets = 0
     if ctx.site_dir:
         index_path = ctx.site_dir / "index.html"
         if not index_path.is_file():
@@ -2389,7 +2428,7 @@ def check_page_weight(ctx: PreflightContext) -> CheckResult:
         base_host = normalize_domain(None, ctx.url) or ""
         measured_assets = 0
         seen_urls: set[str] = set()
-        for ref in insp.asset_refs[:10]:
+        for ref in insp.asset_refs[:15]:
             full_url = urllib.parse.urljoin(f"{ctx.url}/", ref)
             parsed = urllib.parse.urlparse(full_url)
             if parsed.scheme not in {"http", "https"} or not hosts_match(parsed.netloc, base_host):
@@ -2399,11 +2438,30 @@ def check_page_weight(ctx: PreflightContext) -> CheckResult:
             seen_urls.add(full_url)
             try:
                 status, hdrs, _ = http_fetch(full_url, method="HEAD")
-                if status < 400 and hdrs.get("content-length", "").isdigit():
-                    total_bytes += int(hdrs["content-length"])
+                cl = hdrs.get("content-length", "")
+                if status < 400 and cl.isdigit():
+                    total_bytes += int(cl)
                     measured_assets += 1
+                    continue
+                # Fallback to GET if HEAD lacks Content-Length (e.g. br/chunked) or returns 405
+                if status == 405 or (status < 400 and not cl.isdigit()):
+                    g_status, g_hdrs, g_body = http_fetch(full_url, method="GET")
+                    g_cl = g_hdrs.get("content-length", "")
+                    if g_status < 400:
+                        if g_body:
+                            total_bytes += len(g_body)
+                            measured_assets += 1
+                        elif g_cl.isdigit():
+                            total_bytes += int(g_cl)
+                            measured_assets += 1
+                        else:
+                            unmeasured_assets += 1
+                    else:
+                        unmeasured_assets += 1
+                else:
+                    unmeasured_assets += 1
             except BaseException:  # noqa: BLE001
-                continue
+                unmeasured_assets += 1
     else:
         return CheckResult(
             id="page-weight",
@@ -2414,6 +2472,10 @@ def check_page_weight(ctx: PreflightContext) -> CheckResult:
             evidence="No --repo or --url provided",
         )
 
+    asset_note = ""
+    if measured_assets is not None:
+        asset_note = f", {measured_assets} asset(s) measured, {unmeasured_assets} unmeasured"
+
     if html_bytes > html_limit or total_bytes > total_limit:
         return CheckResult(
             id="page-weight",
@@ -2421,8 +2483,18 @@ def check_page_weight(ctx: PreflightContext) -> CheckResult:
             severity="info",
             status="fail",
             auto_fixable=False,
-            evidence=f"Homepage weight exceeds budget (HTML={html_bytes // 1024}KB, total={total_bytes // 1024}KB)",
+            evidence=f"Homepage weight exceeds budget (HTML={html_bytes // 1024}KB, total={total_bytes // 1024}KB{asset_note})",
             fix_hint="Trim inline scripts/styles or compress large critical assets.",
+        )
+
+    if unmeasured_assets > 0:
+        return CheckResult(
+            id="page-weight",
+            category="F",
+            severity="info",
+            status="unverified",
+            auto_fixable=False,
+            evidence=f"Homepage weight partial (HTML={html_bytes / 1024:.1f}KB, total={total_bytes / 1024:.1f}KB{asset_note})",
         )
 
     return CheckResult(
@@ -2431,7 +2503,7 @@ def check_page_weight(ctx: PreflightContext) -> CheckResult:
         severity="info",
         status="pass",
         auto_fixable=False,
-        evidence=f"Homepage weight within budget (HTML={html_bytes / 1024:.1f}KB, total={total_bytes / 1024:.1f}KB)",
+        evidence=f"Homepage weight within budget (HTML={html_bytes / 1024:.1f}KB, total={total_bytes / 1024:.1f}KB{asset_note})",
     )
 
 

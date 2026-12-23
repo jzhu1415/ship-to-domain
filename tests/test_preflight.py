@@ -747,5 +747,87 @@ class TestPhase4Regressions(unittest.TestCase):
                     shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestPhase5Regressions(unittest.TestCase):
+    def test_page_weight_head_br_405_chunked_and_modulepreload(self) -> None:
+        html_doc = (
+            b'<html><head><link rel="modulepreload" href="/mod.js">'
+            b'<link rel="stylesheet" href="/app.css"></head>'
+            b'<body><script src="/main.js"></script></body></html>'
+        )
+
+        # Case 1: br without CL on HEAD + 405 on HEAD -> GET fallback measures all 3 assets
+        def fake_fetch_fallback(url: str, *, follow_redirects: bool = True, method: str = "GET", timeout: int = 10):
+            if url == "https://example.com/":
+                return 200, {}, html_doc
+            if url.endswith("/mod.js") and method == "HEAD":
+                return 200, {"content-encoding": "br"}, b""
+            if url.endswith("/mod.js") and method == "GET":
+                return 200, {}, b"x" * 2048
+            if url.endswith("/app.css") and method == "HEAD":
+                return 405, {}, b""
+            if url.endswith("/app.css") and method == "GET":
+                return 200, {}, b"y" * 4096
+            if url.endswith("/main.js") and method == "HEAD":
+                return 200, {"content-length": "10240"}, b""
+            return 404, {}, b""
+
+        ctx = preflight.PreflightContext(repo=None, url="https://example.com", domain=None)
+        with patch.object(preflight, "http_fetch", side_effect=fake_fetch_fallback):
+            res = preflight.check_page_weight(ctx)
+        self.assertEqual(res.status, "pass")
+        self.assertIn("3 asset(s) measured, 0 unmeasured", res.evidence)
+
+        # Case 2: unmeasurable asset (e.g. GET returns 500) -> status unverified, not silent pass
+        def fake_fetch_unmeasured(url: str, *, follow_redirects: bool = True, method: str = "GET", timeout: int = 10):
+            if url == "https://example.com/":
+                return 200, {}, html_doc
+            if method == "HEAD":
+                return 500, {}, b""
+            return 500, {}, b""
+
+        with patch.object(preflight, "http_fetch", side_effect=fake_fetch_unmeasured):
+            res_u = preflight.check_page_weight(ctx)
+        self.assertEqual(res_u.status, "unverified")
+        self.assertIn("3 unmeasured", res_u.evidence)
+
+    def test_slug_uuid_fallback_exempted_and_keyless_prefix_concat_caught(self) -> None:
+        import shutil
+        import tempfile
+
+        safe_cases = [
+            ("slug", 'const s = params.slug || "my-long-article-slug-2026";\n'),
+            ("uuid", 'const id = req.id ?? "550e8400-e29b-41d4-a716-446655440000";\n'),
+        ]
+        for label, snippet in safe_cases:
+            with self.subTest(label=label):
+                tmp = Path(tempfile.mkdtemp(prefix="preflight_p5_safe_"))
+                try:
+                    (tmp / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+                    (tmp / "app.js").write_text(snippet, encoding="utf-8")
+                    res = by_id(preflight.run_preflight(repo=tmp, domain="example.com"))[
+                        "secret-scan"
+                    ]
+                    self.assertEqual(res["status"], "pass", f"False positive on {label}: {res}")
+                finally:
+                    shutil.rmtree(tmp, ignore_errors=True)
+
+        bad_cases = [
+            ("keyless_sk", 'const k = "sk-" + "9f8e7d6c5b4a3210fedcba987654";\n'),
+            ("keyless_ghp", "const g = 'ghp_' + 'AbCdEf1234567890XyZ12345';\n"),
+        ]
+        for label, snippet in bad_cases:
+            with self.subTest(label=label):
+                tmp = Path(tempfile.mkdtemp(prefix="preflight_p5_bad_"))
+                try:
+                    (tmp / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+                    (tmp / "app.js").write_text(snippet, encoding="utf-8")
+                    res = by_id(preflight.run_preflight(repo=tmp, domain="example.com"))[
+                        "secret-scan"
+                    ]
+                    self.assertEqual(res["status"], "fail", f"Missed {label}: {res}")
+                finally:
+                    shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
