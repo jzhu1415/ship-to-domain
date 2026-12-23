@@ -28,12 +28,28 @@ NETWORK_TIMEOUT_SECONDS = 10
 PREVIEW_HOST_SUFFIXES = (".pages.dev", ".workers.dev", ".vercel.app", ".netlify.app")
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 
-ENV_EXAMPLE_NAMES = {".env.example", ".env.sample"}
+ENV_EXAMPLE_NAMES = {".env.example", ".env.sample", ".env.template", ".env.dist"}
 PLACEHOLDER_SECRET_RE = re.compile(
     r"(?i)(example|placeholder|changeme|replace[_-]?me|your[_-]|dummy|sample|test[_-]?only|fake[_-]?key|xxx+|^\*+$|<[^>]+>)"
 )
 GENERIC_SECRET_PATTERN = re.compile(
-    r"(?i)\b(?:api_?key|secret_?key|access_?token|auth_?token|client_?secret|private_?key|password)\b\s*[:=]\s*[\"']([^\"'\s]{12,})[\"']"
+    r"""(?ix)
+    (?:["'`])?\b(?:
+        api[_-]?key | apikey |
+        secret[_-]?key | access[_-]?token | auth[_-]?token |
+        client[_-]?secret | private[_-]?key | aws_secret_access_key |
+        password | secret | token
+    )\b(?:["'`])?
+    \s*[:=]\s*
+    (?:
+        (["'`])([^"'`\r\n]{8,})\1
+        |
+        ([A-Za-z0-9_./+=~-]{12,})
+    )
+    """
+)
+BEARER_TOKEN_PATTERN = re.compile(
+    r"(?i)\bAuthorization\s*[:=]\s*Bearer\s+([A-Za-z0-9._~+/-]{16,}=*)"
 )
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -1543,18 +1559,43 @@ def check_favicon(ctx: PreflightContext) -> CheckResult:
 # ---------------------------------------------------------------------------
 
 
-def _scan_text_for_secrets(content: str, location: str) -> list[str]:
+def _scan_text_for_secrets(
+    content: str, location: str, *, high_confidence_only: bool = False
+) -> list[str]:
     hits: list[str] = []
     for label, pattern in SECRET_PATTERNS:
         if pattern.search(content):
             hits.append(f"{label} in {location}")
             break
-    for match in GENERIC_SECRET_PATTERN.finditer(content):
+    if high_confidence_only:
+        return hits
+    for match in BEARER_TOKEN_PATTERN.finditer(content):
         val = match.group(1)
         if not PLACEHOLDER_SECRET_RE.search(val):
-            hits.append(f"Generic Secret Assignment in {location}")
+            hits.append(f"Bearer Token in {location}")
             break
+    for match in GENERIC_SECRET_PATTERN.finditer(content):
+        val = match.group(2) or match.group(3) or ""
+        if not val or PLACEHOLDER_SECRET_RE.search(val):
+            continue
+        if val.startswith(("pk_live_", "pk_test_", "http://", "https://")):
+            continue
+        hits.append(f"Generic Secret Assignment in {location}")
+        break
     return hits
+
+
+def _iter_file_chunks(fpath: Path, chunk_size: int = 512 * 1024, overlap: int = 512) -> list[str]:
+    chunks: list[str] = []
+    with fpath.open("r", encoding="utf-8", errors="replace") as fh:
+        prev_tail = ""
+        while True:
+            data = fh.read(chunk_size)
+            if not data:
+                break
+            chunks.append(prev_tail + data)
+            prev_tail = data[-overlap:] if len(data) > overlap else data
+    return chunks
 
 
 def check_secret_scan(ctx: PreflightContext) -> CheckResult:
@@ -1568,10 +1609,10 @@ def check_secret_scan(ctx: PreflightContext) -> CheckResult:
             for fname in files:
                 fpath = root_path / fname
                 rel = str(fpath.relative_to(ctx.repo))
-                if fname in ENV_EXAMPLE_NAMES:
+                is_template = fname in ENV_EXAMPLE_NAMES
+                if is_template:
                     info_notes.append(rel)
-                    continue
-                if fname == ".env" or fname.startswith(".env."):
+                elif fname == ".env" or fname.startswith(".env."):
                     # .env inside deployed site_dir is always a critical leak
                     if ctx.site_dir and (
                         fpath == ctx.site_dir / fname or ctx.site_dir in fpath.parents
@@ -1581,12 +1622,15 @@ def check_secret_scan(ctx: PreflightContext) -> CheckResult:
                 if fpath.suffix.lower() in BINARY_EXTENSIONS:
                     continue
                 try:
-                    if fpath.stat().st_size > 1024 * 1024:
-                        continue
-                    content = fpath.read_text(encoding="utf-8", errors="replace")
+                    for chunk in _iter_file_chunks(fpath):
+                        chunk_hits = _scan_text_for_secrets(
+                            chunk, rel, high_confidence_only=is_template
+                        )
+                        if chunk_hits:
+                            findings.extend(chunk_hits)
+                            break
                 except OSError:
                     continue
-                findings.extend(_scan_text_for_secrets(content, rel))
 
     if ctx.url:
         try:
@@ -2476,6 +2520,23 @@ def _page_url_for_file(site_dir: Path, html_file: Path, domain: str) -> str:
     return f"https://{domain}/{rel}"
 
 
+def _is_safe_target(path: Path, site_dir: Path) -> bool:
+    if path.is_symlink():
+        return False
+    try:
+        resolved_site = site_dir.resolve()
+        resolved_target = path.resolve()
+    except OSError:
+        return False
+    return resolved_target == resolved_site or resolved_site in resolved_target.parents
+
+
+def _infer_html_lang(html_text: str) -> str:
+    # Strip tags to inspect visible text / title for CJK characters
+    visible = re.sub(r"<[^>]+>", " ", html_text)
+    return "zh-CN" if re.search(r"[\u4e00-\u9fff]", visible) else "en"
+
+
 def auto_fix_repo(repo: Path, domain: str) -> list[str]:
     """Apply safe, deterministic repo-only fixes inside site_dir. Returns list of actions."""
     site_dir = resolve_site_dir(repo.resolve())
@@ -2485,39 +2546,80 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
     apex = norm_domain[4:] if norm_domain.startswith("www.") else norm_domain
     actions: list[str] = []
 
-    # 1. robots.txt
+    # 1. robots.txt (merge-safe: preserve existing Disallow rules unless blocks-all)
     robots_path = site_dir / "robots.txt"
-    robots_ok = False
-    if robots_path.is_file():
-        rtext = robots_path.read_text(encoding="utf-8", errors="replace")
-        has_sitemap = any(
-            line.strip().lower().startswith("sitemap:")
-            and not is_preview_or_local_host(
-                urllib.parse.urlparse(line.split(":", 1)[1].strip()).netloc
-            )
-            for line in rtext.splitlines()
-        )
-        if not _robots_blocks_all(rtext) and has_sitemap:
-            robots_ok = True
-    if not robots_ok:
+    sitemap_line = f"Sitemap: https://{norm_domain}/sitemap.xml"
+    if not _is_safe_target(robots_path, site_dir):
+        actions.append("robots.txt: skipped (symlink or outside site_dir)")
+    elif not robots_path.is_file():
         robots_path.write_text(
-            f"User-agent: *\nAllow: /\n\nSitemap: https://{norm_domain}/sitemap.xml\n",
+            f"User-agent: *\nAllow: /\n\n{sitemap_line}\n",
             encoding="utf-8",
         )
-        actions.append("robots.txt: wrote Allow: / and Sitemap directive")
+        actions.append("robots.txt: created with Allow: / and Sitemap directive")
+    else:
+        rtext = robots_path.read_text(encoding="utf-8", errors="replace")
+        new_rtext = rtext
+        if _robots_blocks_all(new_rtext):
+            new_rtext = re.sub(
+                r"(?im)^(\s*Disallow:\s*/\s*(?:#.*)?)$",
+                "Allow: /",
+                new_rtext,
+            )
+            actions.append("robots.txt: replaced site-wide Disallow: / with Allow: /")
+        has_valid_sitemap = False
+        updated_lines: list[str] = []
+        for line in new_rtext.splitlines():
+            if line.strip().lower().startswith("sitemap:"):
+                sm_url = line.split(":", 1)[1].strip()
+                if is_preview_or_local_host(urllib.parse.urlparse(sm_url).netloc):
+                    updated_lines.append(sitemap_line)
+                    has_valid_sitemap = True
+                    actions.append(f"robots.txt: updated preview Sitemap to {sitemap_line}")
+                    continue
+                has_valid_sitemap = True
+            updated_lines.append(line)
+        if not has_valid_sitemap:
+            if updated_lines and updated_lines[-1].strip():
+                updated_lines.append("")
+            updated_lines.append(sitemap_line)
+            actions.append("robots.txt: appended Sitemap directive while preserving existing rules")
+        merged_rtext = "\n".join(updated_lines) + "\n"
+        if merged_rtext != rtext:
+            robots_path.write_text(merged_rtext, encoding="utf-8")
 
-    # 2. sitemap.xml
+    # 2. sitemap.xml (skip symlinks; exclude 404.html, admin*, and non-indexable pages)
     html_files = [
         p
         for p in sorted(site_dir.rglob("*.html"))
-        if not any(part in {"node_modules", ".git"} for part in p.relative_to(site_dir).parts)
+        if _is_safe_target(p, site_dir)
+        and not any(part in {"node_modules", ".git"} for part in p.relative_to(site_dir).parts)
     ]
     sitemap_path = site_dir / "sitemap.xml"
     sitemap_ctx = PreflightContext(repo=repo, url=None, domain=norm_domain)
-    if check_sitemap_exists(sitemap_ctx).status != "pass":
-        urls = [_page_url_for_file(site_dir, f, norm_domain) for f in html_files] or [
-            f"https://{norm_domain}/"
-        ]
+    if not _is_safe_target(sitemap_path, site_dir):
+        actions.append("sitemap.xml: skipped (symlink or outside site_dir)")
+    elif check_sitemap_exists(sitemap_ctx).status != "pass":
+        sitemap_urls: list[str] = []
+        for f in html_files:
+            rel_posix = f.relative_to(site_dir).as_posix()
+            rel_lower = rel_posix.lower()
+            if rel_lower == "404.html" or rel_lower.endswith("/404.html"):
+                continue
+            if rel_lower.startswith("admin") or "/admin" in rel_lower:
+                continue
+            if rel_lower != "index.html":
+                insp_sm = parse_html(f.read_text(encoding="utf-8", errors="replace"))
+                if any(
+                    "noindex" in c.lower()
+                    for c in (
+                        insp_sm.get_meta_by_name("robots")
+                        + insp_sm.get_meta_by_name("googlebot")
+                    )
+                ):
+                    continue
+            sitemap_urls.append(_page_url_for_file(site_dir, f, norm_domain))
+        urls = sitemap_urls or [f"https://{norm_domain}/"]
         url_entries = "\n".join(f"  <url>\n    <loc>{u}</loc>\n  </url>" for u in urls)
         sitemap_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -2528,9 +2630,8 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
         sitemap_path.write_text(sitemap_xml, encoding="utf-8")
         actions.append(f"sitemap.xml: generated with {len(urls)} production URL(s)")
 
-    # 3. _headers
+    # 3. _headers (merge-safe: preserve all path sections and existing headers)
     headers_path = site_dir / "_headers"
-    existing_headers = parse_cloudflare_headers(headers_path)
     required_headers = {
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "strict-origin-when-cross-origin",
@@ -2538,23 +2639,54 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
         "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
         "Content-Security-Policy-Report-Only": "default-src 'self'",
     }
-    needs_headers = any(k.lower() not in existing_headers for k in required_headers) or (
-        "noindex" in existing_headers.get("x-robots-tag", "").lower()
-    )
-    if needs_headers:
-        merged = dict(existing_headers)
-        merged.pop("x-robots-tag", None)
-        lines = ["/*"]
-        written_lower: set[str] = set()
-        for k, v in required_headers.items():
-            val = merged.get(k.lower(), v)
-            lines.append(f"  {k}: {val}")
-            written_lower.add(k.lower())
-        for k_l, v in merged.items():
-            if k_l not in written_lower:
-                lines.append(f"  {k_l}: {v}")
-        headers_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        actions.append("_headers: configured security headers, HSTS, and CSP-Report-Only")
+    sections: list[tuple[str, list[str]]] = []
+    if headers_path.is_file():
+        current_path: Optional[str] = None
+        current_lines: list[str] = []
+        for raw_line in headers_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+                if current_path is not None:
+                    current_lines.append(raw_line)
+                continue
+            if not raw_line[0].isspace():
+                if current_path is not None:
+                    sections.append((current_path, current_lines))
+                current_path = raw_line.strip()
+                current_lines = []
+            elif current_path is not None:
+                current_lines.append(raw_line)
+        if current_path is not None:
+            sections.append((current_path, current_lines))
+
+    global_idx = next((i for i, (p, _) in enumerate(sections) if p in {"/*", "/"}), None)
+    if global_idx is None:
+        sections.insert(0, ("/*", []))
+        global_idx = 0
+
+    g_path, g_lines = sections[global_idx]
+    existing_global_keys = {
+        line.strip().split(":", 1)[0].strip().lower()
+        for line in g_lines
+        if ":" in line and not line.lstrip().startswith("#")
+    }
+    added_headers: list[str] = []
+    for k, v in required_headers.items():
+        if k.lower() not in existing_global_keys:
+            g_lines.append(f"  {k}: {v}")
+            added_headers.append(k)
+
+    if added_headers or not headers_path.is_file():
+        if not _is_safe_target(headers_path, site_dir):
+            actions.append("_headers: skipped (symlink or outside site_dir)")
+        else:
+            out_lines: list[str] = []
+            for sec_path, sec_lines in sections:
+                out_lines.append(sec_path)
+                out_lines.extend(sec_lines)
+            headers_path.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
+            actions.append(
+                f"_headers: added {', '.join(added_headers) or 'security headers'} to {g_path} (preserved existing sections)"
+            )
 
     # 4. _redirects (www -> apex 301)
     redirects_path = site_dir / "_redirects"
@@ -2565,34 +2697,39 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
         for src, dst, status in rules
     )
     if not has_www_rule:
-        prev = redirects_path.read_text(encoding="utf-8", errors="replace") if redirects_path.is_file() else ""
-        rule_line = f"https://www.{apex}/* https://{apex}/:splat 301\n"
-        if prev and not prev.endswith("\n"):
-            prev += "\n"
-        redirects_path.write_text(prev + rule_line, encoding="utf-8")
-        actions.append(f"_redirects: added 301 redirect www.{apex} -> {apex}")
+        if not _is_safe_target(redirects_path, site_dir):
+            actions.append("_redirects: skipped (symlink or outside site_dir)")
+        else:
+            prev = redirects_path.read_text(encoding="utf-8", errors="replace") if redirects_path.is_file() else ""
+            rule_line = f"https://www.{apex}/* https://{apex}/:splat 301\n"
+            if prev and not prev.endswith("\n"):
+                prev += "\n"
+            redirects_path.write_text(prev + rule_line, encoding="utf-8")
+            actions.append(f"_redirects: added 301 redirect www.{apex} -> {apex}")
 
     # 5. favicon.svg & site.webmanifest
     favicon_svg = site_dir / "favicon.svg"
     if not any((site_dir / f).is_file() for f in ("favicon.ico", "favicon.svg", "favicon.png")):
-        favicon_svg.write_text(
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
-            '<rect width="32" height="32" rx="6" fill="#0f172a"/>'
-            '<path d="M16 7l7 16H9z" fill="#38bdf8"/></svg>\n',
-            encoding="utf-8",
-        )
-        actions.append("favicon.svg: created default SVG favicon")
+        if _is_safe_target(favicon_svg, site_dir):
+            favicon_svg.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+                '<rect width="32" height="32" rx="6" fill="#0f172a"/>'
+                '<path d="M16 7l7 16H9z" fill="#38bdf8"/></svg>\n',
+                encoding="utf-8",
+            )
+            actions.append("favicon.svg: created default SVG favicon")
 
     manifest_path = site_dir / "site.webmanifest"
     if not any(
         (site_dir / f).is_file()
         for f in ("site.webmanifest", "manifest.json", "manifest.webmanifest")
     ):
-        manifest_path.write_text(
-            json.dumps({"name": norm_domain, "short_name": norm_domain, "start_url": "/", "display": "standalone"}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        actions.append("site.webmanifest: created web app manifest")
+        if _is_safe_target(manifest_path, site_dir):
+            manifest_path.write_text(
+                json.dumps({"name": norm_domain, "short_name": norm_domain, "start_url": "/", "display": "standalone"}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            actions.append("site.webmanifest: created web app manifest")
 
     # 6. HTML page fixes
     for html_file in html_files:
@@ -2613,18 +2750,19 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
             text = new_text
             actions.append(f"{rel}: removed accidental noindex meta tag")
 
-        # Add lang="en" to <html> if missing
+        # Add inferred lang (zh-CN / en) to <html> if missing
         if not insp.html_lang:
+            inferred_lang = _infer_html_lang(text)
             new_text = re.sub(
                 r"<html\b(?![^>]*\blang=)",
-                '<html lang="en"',
+                lambda _m: f'<html lang="{inferred_lang}"',
                 text,
                 count=1,
                 flags=re.IGNORECASE,
             )
             if new_text != text:
                 text = new_text
-                actions.append(f"{rel}: added lang='en' to <html>")
+                actions.append(f"{rel}: added inferred lang='{inferred_lang}' to <html>")
 
         # Upgrade http:// resource src/href to https:// (mixed-content)
         new_text = re.sub(
@@ -2646,9 +2784,10 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
         # Update or inject canonical
         canonicals = insp.get_canonicals()
         if canonicals:
+            escaped_page_url = html.escape(page_url, quote=True)
             new_text = re.sub(
                 r'(<link\b[^>]*\brel=["\']canonical["\'][^>]*\bhref=["\'])([^"\']*)(["\'])',
-                rf"\g<1>{page_url}\g<3>",
+                lambda m: f"{m.group(1)}{escaped_page_url}{m.group(3)}",
                 text,
                 count=1,
                 flags=re.IGNORECASE,
@@ -2663,9 +2802,10 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
         # Update og:url if pointing to preview/local
         og_urls = insp.get_meta_by_property("og:url")
         if og_urls and is_preview_or_local_host(urllib.parse.urlparse(og_urls[0]).netloc):
+            escaped_page_url = html.escape(page_url, quote=True)
             text = re.sub(
                 r'(<meta\b[^>]*\bproperty=["\']og:url["\'][^>]*\bcontent=["\'])([^"\']*)(["\'])',
-                rf"\g<1>{page_url}\g<3>",
+                lambda m: f"{m.group(1)}{escaped_page_url}{m.group(3)}",
                 text,
                 count=1,
                 flags=re.IGNORECASE,
@@ -2675,21 +2815,29 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
         # Inject missing <head> tags before </head>
         insp_after = parse_html(text)
         head_additions: list[str] = []
+        escaped_page_url = html.escape(page_url, quote=True)
+        escaped_domain = html.escape(norm_domain, quote=True)
         if not insp_after.get_meta_by_name("viewport"):
             head_additions.append('  <meta name="viewport" content="width=device-width, initial-scale=1">')
         if not insp_after.get_canonicals():
-            head_additions.append(f'  <link rel="canonical" href="{page_url}">')
+            head_additions.append(f'  <link rel="canonical" href="{escaped_page_url}">')
         page_title = insp_after.title or norm_domain
+        escaped_title = html.escape(page_title, quote=True)
         if not insp_after.get_meta_by_property("og:title"):
-            head_additions.append(f'  <meta property="og:title" content="{page_title}">')
+            head_additions.append(f'  <meta property="og:title" content="{escaped_title}">')
         if not insp_after.get_meta_by_property("og:description"):
             descs = insp_after.get_meta_by_name("description")
             desc_val = descs[0] if descs else f"Official website for {norm_domain}."
-            head_additions.append(f'  <meta property="og:description" content="{desc_val}">')
+            escaped_desc = html.escape(desc_val, quote=True)
+            head_additions.append(f'  <meta property="og:description" content="{escaped_desc}">')
         if not insp_after.get_meta_by_property("og:image"):
-            head_additions.append(f'  <meta property="og:image" content="https://{norm_domain}/og.png">')
+            head_additions.append(f'  <meta property="og:image" content="https://{escaped_domain}/og.png">')
+            if not (site_dir / "og.png").is_file():
+                actions.append(
+                    f"{rel}: injected og:image placeholder (manual action: add a 1200x630 PNG/JPG at /og.png)"
+                )
         if not insp_after.get_meta_by_property("og:url"):
-            head_additions.append(f'  <meta property="og:url" content="{page_url}">')
+            head_additions.append(f'  <meta property="og:url" content="{escaped_page_url}">')
         if not insp_after.get_meta_by_name("twitter:card"):
             head_additions.append('  <meta name="twitter:card" content="summary_large_image">')
         if not any("icon" in link.get("rel", "").lower().split() for link in insp_after.links):
@@ -2722,7 +2870,8 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
                         "url": page_url,
                     },
                     indent=2,
-                )
+                    ensure_ascii=False,
+                ).replace("</", "<\\/")
                 head_additions.append(
                     f'  <script type="application/ld+json">\n{ld_json}\n  </script>'
                 )
@@ -2730,7 +2879,7 @@ def auto_fix_repo(repo: Path, domain: str) -> list[str]:
 
         if head_additions and "</head>" in text.lower():
             snippet = "\n".join(head_additions) + "\n</head>"
-            text = re.sub(r"</head>", snippet, text, count=1, flags=re.IGNORECASE)
+            text = re.sub(r"</head>", lambda _m: snippet, text, count=1, flags=re.IGNORECASE)
             actions.append(f"{rel}: injected {len(head_additions)} missing <head> tag(s)")
 
         if text != orig:

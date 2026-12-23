@@ -7,9 +7,9 @@
 
 | Phase | Pass | Fail (Blockers / Warns / Info) | Unverified | Skip | Exit Code |
 |---|---|---|---|---|---|
-| Before (`--repo ./dist --domain example.com`) | 2 | 23 (4 / 11 / 8) | 0 | 3 | `1` |
-| After `--fix` + manual secret removal | 25 | 0 (0 / 0 / 0) | 0 | 3 | `0` |
-| Live re-verify (`--url https://example.com`) | 27 | 0 (0 / 0 / 0) | 0 | 1 | `0` |
+| Before (`--repo examples/broken-site --domain example.com`) | 1 | 23 (4 / 11 / 8) | 0 | 4 | `1` |
+| After `--fix` (repo-only) | 17 | 7 (1 / 3 / 3) | 0 | 4 | `1` |
+| After manual secret removal + live re-verify (`--url https://example.com`) | 28 | 0 (0 / 0 / 0) | 0 | 0 | `0` |
 
 ## Live Check Summary (Selected Items)
 

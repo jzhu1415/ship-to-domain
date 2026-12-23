@@ -371,5 +371,234 @@ class TestAutoFix(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
 
 
+class TestPhase2Regressions(unittest.TestCase):
+    def _make_site(self, files: dict[str, str]) -> Path:
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="preflight_p2_"))
+        for name, content in files.items():
+            target = tmp / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        return tmp
+
+    def test_p0_chinese_quoted_and_backslash_titles_with_fix(self) -> None:
+        import shutil
+
+        cases = [
+            ("中文网站标题", "zh-CN"),
+            ('Tom "Cat" Official', "en"),
+            (r"C:\Users\Dev\Site", "en"),
+        ]
+        for title_val, expected_lang in cases:
+            with self.subTest(title_val=title_val):
+                site = self._make_site(
+                    {
+                        "index.html": (
+                            f"<!DOCTYPE html><html><head><title>{title_val}</title></head>"
+                            f"<body><h1>{title_val}</h1></body></html>"
+                        )
+                    }
+                )
+                try:
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(PREFLIGHT_SCRIPT),
+                            "--repo",
+                            str(site),
+                            "--domain",
+                            "example.com",
+                            "--fix",
+                            "--json",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 2, proc.stderr)
+                    data = json.loads(proc.stdout)
+                    checks = by_id(data)
+                    self.assertEqual(checks["og-tags"]["status"], "pass")
+                    self.assertEqual(checks["jsonld-valid"]["status"], "pass")
+                    insp = preflight.parse_html((site / "index.html").read_text(encoding="utf-8"))
+                    self.assertEqual(insp.html_lang, expected_lang)
+                    self.assertEqual(insp.get_meta_by_property("og:title")[0], title_val)
+                finally:
+                    shutil.rmtree(site, ignore_errors=True)
+
+    def test_p1_robots_and_headers_merge_preserves_existing_rules(self) -> None:
+        import shutil
+
+        site = self._make_site(
+            {
+                "index.html": (
+                    '<!DOCTYPE html><html lang="en"><head><title>Merge Test Site</title>'
+                    "</head><body><h1>Hi</h1></body></html>"
+                ),
+                "robots.txt": "User-agent: *\nDisallow: /admin/\nDisallow: /private/\n",
+                "_headers": (
+                    "/api/*\n"
+                    "  X-Robots-Tag: noindex\n"
+                    "  Cache-Control: no-store\n\n"
+                    "/assets/*\n"
+                    "  Cache-Control: public, max-age=31536000, immutable\n"
+                ),
+            }
+        )
+        try:
+            actions = preflight.auto_fix_repo(site, "example.com")
+            self.assertTrue(len(actions) >= 2)
+
+            robots_out = (site / "robots.txt").read_text(encoding="utf-8")
+            self.assertIn("Disallow: /admin/", robots_out)
+            self.assertIn("Disallow: /private/", robots_out)
+            self.assertIn("Sitemap: https://example.com/sitemap.xml", robots_out)
+
+            headers_out = (site / "_headers").read_text(encoding="utf-8")
+            self.assertIn("/api/*", headers_out)
+            self.assertIn("X-Robots-Tag: noindex", headers_out)
+            self.assertIn("Cache-Control: no-store", headers_out)
+            self.assertIn("/assets/*", headers_out)
+            self.assertIn("Cache-Control: public, max-age=31536000, immutable", headers_out)
+            self.assertIn("X-Content-Type-Options: nosniff", headers_out)
+        finally:
+            shutil.rmtree(site, ignore_errors=True)
+
+    def test_p1_secret_scan_new_shapes_large_file_and_templates(self) -> None:
+        import shutil
+
+        secret_cases = [
+            ("unquoted", "config.txt", "api_key=9f8e7d6c5b4a3210fedcba987654\n"),
+            ("hyphenated", "config.json", '{"api-key": "9f8e7d6c5b4a3210fedcba987654"}\n'),
+            ("json_camel", "config.json", '{"apiKey": "9f8e7d6c5b4a3210fedcba987654"}\n'),
+            ("backtick", "app.js", "const api_key=`9f8e7d6c5b4a3210fedcba987654`;\n"),
+            ("bare_secret", "app.js", 'const secret = "9f8e7d6c5b4a3210fedcba987654";\n'),
+            ("bare_token", "app.js", 'const token = "9f8e7d6c5b4a3210fedcba987654";\n'),
+            (
+                "aws_secret",
+                "creds.env",
+                "aws_secret_access_key = k9LmNpQrStUvWxYz0123456789+/aBcDeFgHiJkL\n",
+            ),
+            (
+                "bearer",
+                "req.txt",
+                "Authorization: Bearer 9f8e7d6c5b4a3210fedcba987654\n",
+            ),
+        ]
+        for label, fname, content in secret_cases:
+            with self.subTest(label=label):
+                site = self._make_site(
+                    {"index.html": "<html><body>ok</body></html>", fname: content}
+                )
+                try:
+                    res = by_id(preflight.run_preflight(repo=site, domain="example.com"))[
+                        "secret-scan"
+                    ]
+                    self.assertEqual(res["status"], "fail", f"{label} missed: {res}")
+                finally:
+                    shutil.rmtree(site, ignore_errors=True)
+
+        # >1MB bundle containing a secret must not be skipped
+        site_large = self._make_site(
+            {
+                "index.html": "<html><body>ok</body></html>",
+                "bundle.js": ("// padding\n" * 110000)
+                + 'const api_key = "9f8e7d6c5b4a3210fedcba987654";\n',
+            }
+        )
+        try:
+            res_large = by_id(preflight.run_preflight(repo=site_large, domain="example.com"))[
+                "secret-scan"
+            ]
+            self.assertEqual(res_large["status"], "fail")
+        finally:
+            shutil.rmtree(site_large, ignore_errors=True)
+
+        # Stripe publishable key must not false-positive
+        site_pk = self._make_site(
+            {
+                "index.html": "<html><body>ok</body></html>",
+                "app.js": 'const key = "pk_live_51AbCdEfGhIjKlMnOpQrStUvWxYz1234";\n',
+            }
+        )
+        try:
+            res_pk = by_id(preflight.run_preflight(repo=site_pk, domain="example.com"))[
+                "secret-scan"
+            ]
+            self.assertEqual(res_pk["status"], "pass")
+        finally:
+            shutil.rmtree(site_pk, ignore_errors=True)
+
+        # .env.template & .env.dist with placeholders exempted, but real Google key inside .env.example caught
+        site_tpl = self._make_site(
+            {
+                "index.html": "<html><body>ok</body></html>",
+                ".env.template": "API_KEY=your_api_key_placeholder\n",
+                ".env.dist": "SECRET=changeme_local_only\n",
+            }
+        )
+        try:
+            res_tpl = by_id(preflight.run_preflight(repo=site_tpl, domain="example.com"))[
+                "secret-scan"
+            ]
+            self.assertEqual(res_tpl["status"], "pass")
+        finally:
+            shutil.rmtree(site_tpl, ignore_errors=True)
+
+        fake_google = "AIza" + "SyB1234567890abcdefghijklmnopqrstuv"
+        site_tpl_leak = self._make_site(
+            {
+                "index.html": "<html><body>ok</body></html>",
+                ".env.example": f"GOOGLE_API_KEY={fake_google}\n",
+            }
+        )
+        try:
+            res_tpl_leak = by_id(
+                preflight.run_preflight(repo=site_tpl_leak, domain="example.com")
+            )["secret-scan"]
+            self.assertEqual(res_tpl_leak["status"], "fail")
+            self.assertIn("Google API Key", res_tpl_leak["evidence"])
+        finally:
+            shutil.rmtree(site_tpl_leak, ignore_errors=True)
+
+    def test_p2_symlink_guard_sitemap_exclusions_and_og_image_hint(self) -> None:
+        import shutil
+        import tempfile
+
+        outside_dir = Path(tempfile.mkdtemp(prefix="preflight_outside_"))
+        outside_file = outside_dir / "external.html"
+        outside_file.write_text("<html><head></head><body>outside</body></html>", encoding="utf-8")
+
+        site = self._make_site(
+            {
+                "404.html": "<html><head><title>404</title></head><body>Not found</body></html>",
+                "admin.html": "<html><head><title>Admin</title></head><body>Admin</body></html>",
+                "draft.html": '<html><head><meta name="robots" content="noindex"></head><body>Draft</body></html>',
+                "about.html": "<html><head><title>About Us Page</title></head><body><h1>About</h1></body></html>",
+            }
+        )
+        try:
+            (site / "index.html").symlink_to(outside_file)
+            actions = preflight.auto_fix_repo(site, "example.com")
+            # Outside symlink target must remain untouched
+            self.assertEqual(
+                outside_file.read_text(encoding="utf-8"),
+                "<html><head></head><body>outside</body></html>",
+            )
+            sitemap_text = (site / "sitemap.xml").read_text(encoding="utf-8")
+            self.assertIn("https://example.com/about.html", sitemap_text)
+            self.assertNotIn("404.html", sitemap_text)
+            self.assertNotIn("admin.html", sitemap_text)
+            self.assertNotIn("draft.html", sitemap_text)
+            self.assertTrue(
+                any("og:image placeholder" in a for a in actions),
+                f"Expected og:image placeholder note in {actions}",
+            )
+        finally:
+            shutil.rmtree(site, ignore_errors=True)
+            shutil.rmtree(outside_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
