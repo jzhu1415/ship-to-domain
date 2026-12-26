@@ -582,6 +582,31 @@ def check_https_ok(ctx: PreflightContext) -> CheckResult:
         )
 
 
+def _canonical_redirect(source: str, location: str, host: str, port: int) -> bool:
+    """Validate the first hop without following an untrusted Location."""
+    if (not location or "\\" in location or location.startswith("///")
+            or re.search(r"[\s\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})", location)):
+        return False
+    try:
+        raw = urllib.parse.urlsplit(location)
+        if (raw.scheme or location.startswith("//")) and not raw.netloc:
+            return False
+        target = urllib.parse.urlsplit(urllib.parse.urljoin(source, location))
+        origin = urllib.parse.urlsplit(source)
+        expected = host.lower().removesuffix(".")
+        return (
+            target.scheme == "https"
+            and target.username is None
+            and not target.netloc.endswith(":")
+            and expected != ""
+            and (target.hostname or "").removesuffix(".") == expected
+            and (443 if target.port is None else target.port) == port
+            and (origin.scheme == "http" or (origin.hostname or "").removesuffix(".") != expected)
+        )
+    except ValueError:
+        return False
+
+
 def check_http_redirect(ctx: PreflightContext) -> CheckResult:
     if not ctx.url:
         return CheckResult(
@@ -598,7 +623,9 @@ def check_http_redirect(ctx: PreflightContext) -> CheckResult:
     try:
         status, headers, _ = http_fetch(http_url, follow_redirects=False)
         location = headers.get("location", "")
-        if status in {301, 308} and location.startswith("https://"):
+        if status in {301, 308} and _canonical_redirect(
+            http_url, location, ctx.domain or "", parsed.port or 443
+        ):
             return CheckResult(
                 id="http-redirect",
                 category="A",
@@ -664,7 +691,7 @@ def _is_subdomain(host: str) -> bool:
 def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
     if ctx.url:
         parsed = urllib.parse.urlparse(ctx.url)
-        host = parsed.netloc.split(":")[0].lower()
+        host = (parsed.hostname or "").removesuffix(".")
         if host in LOCAL_HOSTS:
             return CheckResult(
                 id="www-canonical-host",
@@ -685,10 +712,9 @@ def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
             )
         apex = host[4:] if host.startswith("www.") else host
         www = f"www.{apex}"
-        scheme = parsed.scheme or "https"
         port_suffix = f":{parsed.port}" if parsed.port else ""
         try:
-            s_apex, h_apex, _ = http_fetch(f"{scheme}://{apex}{port_suffix}/", follow_redirects=False)
+            s_apex, h_apex, _ = http_fetch(f"https://{apex}{port_suffix}/", follow_redirects=False)
         except BaseException as exc:  # noqa: BLE001
             status_val = "unverified" if is_timeout_error(exc) else "fail"
             return CheckResult(
@@ -702,7 +728,7 @@ def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
             )
 
         try:
-            s_www, h_www, _ = http_fetch(f"{scheme}://{www}{port_suffix}/", follow_redirects=False)
+            s_www, h_www, _ = http_fetch(f"https://{www}{port_suffix}/", follow_redirects=False)
         except BaseException as exc:  # noqa: BLE001
             if is_timeout_error(exc):
                 return CheckResult(
@@ -713,7 +739,7 @@ def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
                     auto_fixable=True,
                     evidence=f"Timed out checking {www}: {exc}",
                 )
-            if s_apex == 200:
+            if s_apex == 200 and (ctx.domain or "").removesuffix(".") == apex:
                 return CheckResult(
                     id="www-canonical-host",
                     category="A",
@@ -731,9 +757,14 @@ def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
                 evidence=f"{apex} -> {s_apex}, {www} failed: {exc}",
             )
 
-        apex_redirects = s_apex in {301, 308} and www in h_apex.get("location", "")
-        www_redirects = s_www in {301, 308} and apex in h_www.get("location", "")
-        if (s_apex == 200 and www_redirects) or (s_www == 200 and apex_redirects):
+        canonical = (ctx.domain or "").removesuffix(".")
+        if canonical == apex:
+            source, status, headers, destination = www, s_www, h_www, s_apex
+        else:
+            source, status, headers, destination = apex, s_apex, h_apex, s_www
+        if (canonical in {apex, www} and destination == 200 and status in {301, 308}
+                and _canonical_redirect(f"https://{source}{port_suffix}/",
+                                        headers.get("location", ""), canonical, parsed.port or 443)):
             return CheckResult(
                 id="www-canonical-host",
                 category="A",
@@ -2655,11 +2686,16 @@ def run_preflight(
             results.append(check_fn(ctx))
         except BaseException as exc:  # noqa: BLE001
             check_id = check_fn.__name__.removeprefix("check_").replace("_", "-")
+            # Preserve required checks even when they fail before returning a result.
+            required = check_fn in (
+                check_dns_resolves, check_https_ok, check_robots_exists,
+                check_sitemap_exists, check_noindex_accident, check_secret_scan,
+            )
             results.append(
                 CheckResult(
                     id=check_id,
                     category="?",
-                    severity="warn",
+                    severity="blocker" if required else "warn",
                     status="unverified",
                     auto_fixable=False,
                     evidence=f"Check raised unexpected error: {exc}",
@@ -2683,12 +2719,17 @@ def run_preflight(
         ),
     }
 
+    incomplete = bool(ctx.url) and any(
+        r.severity == "blocker" and r.status == "unverified" for r in results
+    )
+    verdict = "blocked" if summary["blockers_failed"] else "incomplete" if incomplete else "ready"
     return {
         "domain": ctx.domain,
         "repo": str(ctx.repo) if ctx.repo else None,
         "site_dir": str(ctx.site_dir) if ctx.site_dir else None,
         "url": ctx.url,
-        "launch_ready": summary["blockers_failed"] == 0,
+        "launch_ready": verdict == "ready",
+        "verdict": verdict,
         "summary": summary,
         "checks": [asdict(r) for r in results],
     }
@@ -2697,6 +2738,8 @@ def run_preflight(
 def format_table(report: dict[str, Any]) -> str:
     lines: list[str] = []
     verdict = "READY (no blockers)" if report["launch_ready"] else "BLOCKED (fix blockers)"
+    if report.get("verdict") == "incomplete":
+        verdict = "INCOMPLETE (retry unverified blockers)"
     lines.append(f"ship-to-domain preflight — {verdict}")
     if report.get("domain"):
         lines.append(f"Domain: {report['domain']}")

@@ -46,8 +46,8 @@ Run the deterministic checker against the local repo/build:
 ```bash
 python3 scripts/preflight.py --repo <repo-path> --domain <example.com> --json
 ```
-- Exit `0`: no blockers (`launch_ready: true`).
-- Exit `1`: one or more `blocker` items failed (`launch_ready: false`).
+- Exit `0`: `verdict=ready`, `launch_ready: true`. Local-only skips are expected.
+- Exit `1`: `launch_ready: false`. Any failed blocker means `verdict=blocked`. Otherwise an unverified blocker with `--url` means `verdict=incomplete`. Retry incomplete checks before declaring readiness.
 - Exit `2`: script/argument error.
 
 If `secret-scan` fails, **halt immediately** and ask the user to remove/rotate the leaked credential before continuing.
@@ -73,6 +73,7 @@ For repo-fixable `blocker` and `warn` items (missing `robots.txt`, `sitemap.xml`
    ```bash
    python3 scripts/preflight.py --repo <repo-path> --url https://<example.com> --json
    ```
+   Use the canonical HTTPS URL (including www if selected). Review first-hop HTTP and www/apex redirect warnings separately even on exit 0.
 2. Output the Launch Report using the template below.
 3. Include free, manual post-launch indexing steps:
    - Submit `https://<example.com>/sitemap.xml` in **Google Search Console** (free).
@@ -83,7 +84,7 @@ For repo-fixable `blocker` and `warn` items (missing `robots.txt`, `sitemap.xml`
 ```markdown
 ## Launch Report: <domain>
 
-**Verdict**: READY TO LAUNCH / BLOCKED (X blockers remaining)
+**Verdict**: READY TO LAUNCH / INCOMPLETE / BLOCKED (X blockers remaining)
 **Commit / Version**: `<git-sha>` (Rollback: `<rollback-command>`)
 
 | Check ID | Category | Severity | Status | Evidence | Fix / Next Action |
