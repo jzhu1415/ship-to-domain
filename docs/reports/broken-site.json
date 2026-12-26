@@ -1,0 +1,272 @@
+{
+  "domain": "example.com",
+  "repo": "examples/broken-site",
+  "site_dir": "examples/broken-site",
+  "url": null,
+  "launch_ready": false,
+  "verdict": "blocked",
+  "summary": {
+    "total": 28,
+    "pass": 1,
+    "fail": 23,
+    "unverified": 0,
+    "skip": 4,
+    "blockers_failed": 4,
+    "warns_failed": 11,
+    "infos_failed": 8
+  },
+  "checks": [
+    {
+      "id": "dns-resolves",
+      "category": "A",
+      "severity": "blocker",
+      "status": "skip",
+      "auto_fixable": false,
+      "evidence": "Skipped in --repo-only mode (pass --url to verify live DNS)",
+      "fix_hint": "Run preflight with --url https://yourdomain.com after DNS setup."
+    },
+    {
+      "id": "https-ok",
+      "category": "A",
+      "severity": "blocker",
+      "status": "skip",
+      "auto_fixable": false,
+      "evidence": "Skipped in --repo-only mode (pass --url to verify live HTTPS)",
+      "fix_hint": "Run preflight with --url https://yourdomain.com after deployment."
+    },
+    {
+      "id": "http-redirect",
+      "category": "A",
+      "severity": "warn",
+      "status": "skip",
+      "auto_fixable": true,
+      "evidence": "Skipped in --repo-only mode (Cloudflare Always Use HTTPS is verified against --url)",
+      "fix_hint": "Enable Always Use HTTPS in Cloudflare SSL/TLS -> Edge Certificates."
+    },
+    {
+      "id": "www-canonical-host",
+      "category": "A",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "No www <-> example.com 301 redirect found in _redirects",
+      "fix_hint": "Add `https://www.example.com/* https://example.com/:splat 301` to _redirects or configure a Cloudflare Redirect Rule."
+    },
+    {
+      "id": "hsts",
+      "category": "A",
+      "severity": "info",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "Strict-Transport-Security not configured in _headers",
+      "fix_hint": "Add `Strict-Transport-Security: max-age=31536000; includeSubDomains` under /* in _headers."
+    },
+    {
+      "id": "robots-exists",
+      "category": "B",
+      "severity": "blocker",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "/robots.txt contains `User-agent: *` with `Disallow: /`, blocking all search indexing",
+      "fix_hint": "Replace `Disallow: /` with `Allow: /` in robots.txt."
+    },
+    {
+      "id": "robots-sitemap-line",
+      "category": "B",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "robots.txt has no Sitemap: directive",
+      "fix_hint": "Append `Sitemap: https://<domain>/sitemap.xml` to robots.txt."
+    },
+    {
+      "id": "sitemap-exists",
+      "category": "B",
+      "severity": "blocker",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "sitemap.xml not found in site directory",
+      "fix_hint": "Generate sitemap.xml containing all public HTTPS URLs on your production domain."
+    },
+    {
+      "id": "canonical",
+      "category": "B",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "index.html: canonical points to preview/local host (https://my-app-preview.pages.dev/)",
+      "fix_hint": "Set <link rel=\"canonical\" href=\"https://<domain>/...\"> on every page."
+    },
+    {
+      "id": "noindex-accident",
+      "category": "B",
+      "severity": "blocker",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "Homepage has <meta name='robots' content='noindex, nofollow'> blocking indexing",
+      "fix_hint": "Remove `noindex` from the robots meta tag on production pages."
+    },
+    {
+      "id": "title-desc",
+      "category": "B",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "index.html: title length 3 outside 10-70 chars; index.html: missing meta description",
+      "fix_hint": "Ensure each page has a unique <title> (10-70 chars) and <meta name='description'> (50-160 chars)."
+    },
+    {
+      "id": "lang-attr",
+      "category": "B",
+      "severity": "info",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "<html> element is missing a lang attribute",
+      "fix_hint": "Add `lang=\"en\"` (or your content language) to the <html> tag."
+    },
+    {
+      "id": "og-tags",
+      "category": "C",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "Missing Open Graph meta tag(s): og:description",
+      "fix_hint": "Add og:title, og:description, og:image, and og:url <meta property='...'> tags to <head>."
+    },
+    {
+      "id": "og-image",
+      "category": "C",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "og:image uses SVG (https://example.com/og.svg), which most social platforms do not render",
+      "fix_hint": "Convert og:image to a 1200x630 PNG or JPG."
+    },
+    {
+      "id": "twitter-card",
+      "category": "C",
+      "severity": "info",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "Missing <meta name='twitter:card'>",
+      "fix_hint": "Add `<meta name=\"twitter:card\" content=\"summary_large_image\">` to <head>."
+    },
+    {
+      "id": "favicon",
+      "category": "C",
+      "severity": "info",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "Missing favicon, web manifest",
+      "fix_hint": "Add favicon.ico/svg and site.webmanifest linked in <head>."
+    },
+    {
+      "id": "jsonld-valid",
+      "category": "D",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "JSON-LD block #1 is invalid JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+      "fix_hint": "Fix JSON syntax in <script type='application/ld+json'>."
+    },
+    {
+      "id": "h1-single",
+      "category": "D",
+      "severity": "info",
+      "status": "fail",
+      "auto_fixable": false,
+      "evidence": "index.html: found 2 <h1> tag(s)",
+      "fix_hint": "Use exactly one <h1> per page for clear heading hierarchy."
+    },
+    {
+      "id": "img-alt",
+      "category": "D",
+      "severity": "info",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "index.html: http://insecure.example.com/hero.jpg missing alt; index.html: http://insecure.example.com/hero.jpg missing width/height",
+      "fix_hint": "Add alt, width, and height attributes to every <img> tag."
+    },
+    {
+      "id": "broken-links",
+      "category": "D",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": false,
+      "evidence": "Broken internal link(s): index.html -> /does-not-exist.html",
+      "fix_hint": "Fix or remove broken internal <a> href targets."
+    },
+    {
+      "id": "secret-scan",
+      "category": "E",
+      "severity": "blocker",
+      "status": "fail",
+      "auto_fixable": false,
+      "evidence": "Stripe Secret Key in config.js",
+      "fix_hint": "STOP deployment. Remove secrets/env files from repo & build output, and rotate any exposed keys."
+    },
+    {
+      "id": "security-headers",
+      "category": "E",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "Missing in _headers: X-Content-Type-Options: nosniff, Referrer-Policy, X-Frame-Options or CSP frame-ancestors",
+      "fix_hint": "Add X-Content-Type-Options, Referrer-Policy, and X-Frame-Options to Cloudflare _headers."
+    },
+    {
+      "id": "csp-present",
+      "category": "E",
+      "severity": "info",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "No Content-Security-Policy header configured",
+      "fix_hint": "Start with Content-Security-Policy-Report-Only in _headers before enforcing."
+    },
+    {
+      "id": "mixed-content",
+      "category": "E",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "Found http:// resource reference(s): index.html: <img src='http://insecure.example.com/hero.jpg'>",
+      "fix_hint": "Upgrade all script/img/link/iframe/media URLs from http:// to https://."
+    },
+    {
+      "id": "viewport",
+      "category": "F",
+      "severity": "warn",
+      "status": "fail",
+      "auto_fixable": true,
+      "evidence": "Missing <meta name='viewport' content='width=device-width, initial-scale=1'>",
+      "fix_hint": "Add `<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">` to <head>."
+    },
+    {
+      "id": "page-weight",
+      "category": "F",
+      "severity": "info",
+      "status": "pass",
+      "auto_fixable": false,
+      "evidence": "Homepage weight within budget (HTML=0.7KB, total=0.8KB)",
+      "fix_hint": ""
+    },
+    {
+      "id": "img-format",
+      "category": "F",
+      "severity": "info",
+      "status": "fail",
+      "auto_fixable": false,
+      "evidence": "Large PNG/JPG >150KB (prefer WebP/AVIF or compress): large-hero.png (169KB)",
+      "fix_hint": "Convert large raster images to WebP/AVIF or compress below 150KB."
+    },
+    {
+      "id": "compression",
+      "category": "F",
+      "severity": "info",
+      "status": "skip",
+      "auto_fixable": false,
+      "evidence": "Skipped in --repo-only mode (Cloudflare edge applies gzip/brotli; verify with --url)",
+      "fix_hint": ""
+    }
+  ]
+}

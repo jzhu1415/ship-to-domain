@@ -1,0 +1,8 @@
+{
+  "name": "ship-to-domain Launch Preflight",
+  "short_name": "ship-to-domain",
+  "start_url": "/ship-to-domain/",
+  "display": "standalone",
+  "background_color": "#0b1220",
+  "theme_color": "#0b1220"
+}

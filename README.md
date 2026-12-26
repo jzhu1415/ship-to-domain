@@ -55,6 +55,38 @@ Measured on the included fixtures (`examples/broken-site` vs. `examples/good-sit
 
 To stay focused and fast, `ship-to-domain` intentionally excludes: legal/compliance pages, paid analytics integration, directory submissions, Product Hunt launch checklists, keyword research, copywriting, backend/database hosting, and non-Cloudflare platforms.
 
+## Read-Only MCP Server / 只读 MCP 服务
+
+Zero-dependency stdio MCP server exposing three strictly read-only tools (no `--fix`, no writes, no deploy):
+
+- `preflight_list_checks` — metadata for all 28 deterministic checks (offline)
+- `preflight_check` — runs `scripts/preflight.py` in read-only mode (`repo` / `url` / `domain`)
+- `preflight_render_report` — renders an XSS-safe HTML or Markdown report in memory
+
+```json
+{
+  "mcpServers": {
+    "ship-to-domain": {
+      "command": "python3",
+      "args": ["scripts/mcp_server.py"]
+    }
+  }
+}
+```
+
+Optional hardening flags: `--allow-root <dir>` (restrict `repo` scans to a root directory), `--live-only` (disable `repo` scans), `--block-private` (reject localhost/private/link-local URLs).
+
+## Public Inspection Report Page / 公开检查报告页
+
+- **Live report & distribution page**: <https://jzhu1415.github.io/ship-to-domain/> (served from `docs/`)
+- Displays real `preflight.py` fixture snapshots (`broken-site`, `broken-site` after `--fix`, `good-site`), copyable Skill/CLI/MCP install snippets, and a client-side JSON report loader (zero uploads).
+- Rebuild locally:
+
+```bash
+python3 scripts/report.py --build-site docs
+python3 scripts/report.py --input report.json --format html --output report.html
+```
+
 ## Tests / 运行测试
 
 ```bash

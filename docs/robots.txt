@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://jzhu1415.github.io/ship-to-domain/sitemap.xml

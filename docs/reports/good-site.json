@@ -1,0 +1,272 @@
+{
+  "domain": "example.com",
+  "repo": "examples/good-site",
+  "site_dir": "examples/good-site",
+  "url": null,
+  "launch_ready": true,
+  "verdict": "ready",
+  "summary": {
+    "total": 28,
+    "pass": 24,
+    "fail": 0,
+    "unverified": 0,
+    "skip": 4,
+    "blockers_failed": 0,
+    "warns_failed": 0,
+    "infos_failed": 0
+  },
+  "checks": [
+    {
+      "id": "dns-resolves",
+      "category": "A",
+      "severity": "blocker",
+      "status": "skip",
+      "auto_fixable": false,
+      "evidence": "Skipped in --repo-only mode (pass --url to verify live DNS)",
+      "fix_hint": "Run preflight with --url https://yourdomain.com after DNS setup."
+    },
+    {
+      "id": "https-ok",
+      "category": "A",
+      "severity": "blocker",
+      "status": "skip",
+      "auto_fixable": false,
+      "evidence": "Skipped in --repo-only mode (pass --url to verify live HTTPS)",
+      "fix_hint": "Run preflight with --url https://yourdomain.com after deployment."
+    },
+    {
+      "id": "http-redirect",
+      "category": "A",
+      "severity": "warn",
+      "status": "skip",
+      "auto_fixable": true,
+      "evidence": "Skipped in --repo-only mode (Cloudflare Always Use HTTPS is verified against --url)",
+      "fix_hint": "Enable Always Use HTTPS in Cloudflare SSL/TLS -> Edge Certificates."
+    },
+    {
+      "id": "www-canonical-host",
+      "category": "A",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "Found www/apex 301/308 canonical redirect rule in _redirects",
+      "fix_hint": ""
+    },
+    {
+      "id": "hsts",
+      "category": "A",
+      "severity": "info",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "_headers defines Strict-Transport-Security: max-age=31536000; includeSubDomains",
+      "fix_hint": ""
+    },
+    {
+      "id": "robots-exists",
+      "category": "B",
+      "severity": "blocker",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "/robots.txt exists and allows crawling",
+      "fix_hint": ""
+    },
+    {
+      "id": "robots-sitemap-line",
+      "category": "B",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "robots.txt declares Sitemap: https://example.com/sitemap.xml",
+      "fix_hint": ""
+    },
+    {
+      "id": "sitemap-exists",
+      "category": "B",
+      "severity": "blocker",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "sitemap.xml is valid XML with 1 production URL(s)",
+      "fix_hint": ""
+    },
+    {
+      "id": "canonical",
+      "category": "B",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "All 1 page(s) have valid HTTPS canonical URLs",
+      "fix_hint": ""
+    },
+    {
+      "id": "noindex-accident",
+      "category": "B",
+      "severity": "blocker",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "No accidental noindex meta tag or X-Robots-Tag header on homepage",
+      "fix_hint": ""
+    },
+    {
+      "id": "title-desc",
+      "category": "B",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "All 1 page(s) have unique, well-sized title and description",
+      "fix_hint": ""
+    },
+    {
+      "id": "lang-attr",
+      "category": "B",
+      "severity": "info",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "<html lang='en'>",
+      "fix_hint": ""
+    },
+    {
+      "id": "og-tags",
+      "category": "C",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "All required Open Graph tags (og:title, og:description, og:image, og:url) present",
+      "fix_hint": ""
+    },
+    {
+      "id": "og-image",
+      "category": "C",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "og:image is PNG (1200x630)",
+      "fix_hint": ""
+    },
+    {
+      "id": "twitter-card",
+      "category": "C",
+      "severity": "info",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "twitter:card=summary_large_image",
+      "fix_hint": ""
+    },
+    {
+      "id": "favicon",
+      "category": "C",
+      "severity": "info",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "Favicon and web app manifest detected",
+      "fix_hint": ""
+    },
+    {
+      "id": "jsonld-valid",
+      "category": "D",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "1 valid JSON-LD block(s) found",
+      "fix_hint": ""
+    },
+    {
+      "id": "h1-single",
+      "category": "D",
+      "severity": "info",
+      "status": "pass",
+      "auto_fixable": false,
+      "evidence": "All 1 page(s) have exactly one <h1>",
+      "fix_hint": ""
+    },
+    {
+      "id": "img-alt",
+      "category": "D",
+      "severity": "info",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "All 0 <img> element(s) have alt, width, and height",
+      "fix_hint": ""
+    },
+    {
+      "id": "broken-links",
+      "category": "D",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": false,
+      "evidence": "Checked 0 internal link(s), 0 broken",
+      "fix_hint": ""
+    },
+    {
+      "id": "secret-scan",
+      "category": "E",
+      "severity": "blocker",
+      "status": "pass",
+      "auto_fixable": false,
+      "evidence": "No exposed .env files or secret key patterns detected",
+      "fix_hint": ""
+    },
+    {
+      "id": "security-headers",
+      "category": "E",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "Core security headers present in _headers",
+      "fix_hint": ""
+    },
+    {
+      "id": "csp-present",
+      "category": "E",
+      "severity": "info",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "Content-Security-Policy header configured",
+      "fix_hint": ""
+    },
+    {
+      "id": "mixed-content",
+      "category": "E",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "No insecure http:// resource references found",
+      "fix_hint": ""
+    },
+    {
+      "id": "viewport",
+      "category": "F",
+      "severity": "warn",
+      "status": "pass",
+      "auto_fixable": true,
+      "evidence": "viewport=width=device-width, initial-scale=1",
+      "fix_hint": ""
+    },
+    {
+      "id": "page-weight",
+      "category": "F",
+      "severity": "info",
+      "status": "pass",
+      "auto_fixable": false,
+      "evidence": "Homepage weight within budget (HTML=1.2KB, total=1.2KB)",
+      "fix_hint": ""
+    },
+    {
+      "id": "img-format",
+      "category": "F",
+      "severity": "info",
+      "status": "pass",
+      "auto_fixable": false,
+      "evidence": "No oversized (>150KB) unoptimized raster images found",
+      "fix_hint": ""
+    },
+    {
+      "id": "compression",
+      "category": "F",
+      "severity": "info",
+      "status": "skip",
+      "auto_fixable": false,
+      "evidence": "Skipped in --repo-only mode (Cloudflare edge applies gzip/brotli; verify with --url)",
+      "fix_hint": ""
+    }
+  ]
+}
