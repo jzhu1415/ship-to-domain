@@ -38,7 +38,7 @@ Measured on the included fixtures (`examples/broken-site` vs. `examples/good-sit
 ## Why `ship-to-domain`? / 四个核心差异点
 
 1. **Cloudflare-native end-to-end / Cloudflare 原生端到端**：Deploys to Cloudflare Pages or Workers Static Assets with custom domain binding, DNS guidance, `_headers`, and `www` -> apex `301` redirects.
-2. **Deterministic script + auto-fix + re-verify loop / 确定性脚本 + 自动修复 + 复验闭环**：`scripts/preflight.py` outputs structured `--json` (`0` ready / `1` blocked / `2` error). `--fix` repairs repo-level issues and automatically re-verifies.
+2. **Deterministic script + auto-fix + re-verify loop / 确定性脚本 + 自动修复 + 复验闭环**：`scripts/preflight.py` outputs structured `--json` (`0` ready / `1` blocked or incomplete / `2` error). `--fix` repairs repo-level issues and automatically re-verifies.
 3. **Lightweight & Free-tier only / 轻量免费**：Uses Cloudflare Free plan, Google Search Console, and Bing Webmaster Tools. Zero third-party CLI or paid SaaS dependencies.
 4. **Evidence-based GEO / 证据型 GEO（不卖 `llms.txt` 玄学）**：Never claims `llms.txt` improves rankings or AI citations. Focuses strictly on crawlability, canonicalization, semantic HTML, and valid JSON-LD (`references/geo-evidence.md`).
 
