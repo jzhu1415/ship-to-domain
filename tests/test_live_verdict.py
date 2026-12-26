@@ -60,3 +60,29 @@ class LiveChecks(unittest.TestCase):
             (301, {"location": "https://launch.test/"}, b""),
         ]):
             self.assertEqual(pf.check_www_canonical_host(ctx).status, "fail")
+
+    def test_wrong_hop_alone_blocks(self):
+        ok = (200, {}, b"")
+        for location in ("https://launch.test.other.test/", "http://launch.test/",
+                         "https://launch.test:99/", "https://www.launch.test/", ""):
+            bad = (301, {"location": location}, b"")
+            for check, replies in [
+                (pf.check_http_redirect, [bad]),
+                (pf.check_www_canonical_host, [ok, bad]),
+                (pf.check_www_canonical_host, [bad, ok]),
+            ]:
+                with self.subTest(location=location, check=check.__name__), \
+                        patch.object(pf, "ALL_CHECKS", [check]), \
+                        patch.object(pf, "http_fetch", side_effect=replies):
+                    result = pf.run_preflight(url="https://launch.test")
+                    self.assertEqual(result["verdict"], "blocked")
+                    self.assertFalse(result["launch_ready"])
+
+    def test_optional_redirects(self):
+        ok = (200, {}, b"")
+        for alias in (ok, OSError(), (302, {"location": "https://launch.test/"}, b"")):
+            with patch.object(pf, "ALL_CHECKS", [pf.check_http_redirect, pf.check_www_canonical_host]), \
+                    patch.object(pf, "http_fetch", side_effect=[ok, ok, alias]):
+                report = pf.run_preflight(url="https://launch.test")
+                self.assertTrue(report["launch_ready"])
+                self.assertEqual(report["summary"]["blockers_failed"], 0)

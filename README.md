@@ -19,7 +19,7 @@ python3 scripts/preflight.py --url https://example.com
 
 With `--json`, `verdict` is `ready` (exit 0), `blocked` (any failed blocker, exit 1), or `incomplete` (with `--url`, an unverified blocker and no failed blockers, exit 1). Only `ready` sets `launch_ready: true`. Local-only skips are expected. Exit 2 indicates an argument or script error.
 
-Live redirect warnings check the first 301/308 hop against the HTTPS origin selected by `--domain` (default: the `--url` host), using the URL's explicit port or 443. Choose the canonical host, including `www` when applicable. Warnings alone do not change the exit code.
+Live redirect checks validate the first hop against the HTTPS origin selected by `--domain` (default: the `--url` host), using the URL's explicit port or 443. Choose the canonical host, including `www` when applicable. A 301/302/303/307/308 with a missing or invalid Location, wrong origin or direct loop blocks launch (exit 1). A missing redirect, duplicate 200 responses or a valid but temporary redirect remains a warning. An unreachable optional www alias is allowed when the canonical apex serves 200 (timeouts remain unverified warnings).
 
 ## Preflight Detection Results / 检测结果对比
 

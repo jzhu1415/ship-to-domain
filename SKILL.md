@@ -73,7 +73,7 @@ For repo-fixable `blocker` and `warn` items (missing `robots.txt`, `sitemap.xml`
    ```bash
    python3 scripts/preflight.py --repo <repo-path> --url https://<example.com> --json
    ```
-   Use the canonical HTTPS URL (including www if selected). Review first-hop HTTP and www/apex redirect warnings separately even on exit 0.
+   Use the canonical HTTPS URL (including www if selected). Invalid first-hop HTTP or www/apex redirects block launch (exit 1), including wrong HTTPS origins and self-loops. Missing consolidation and valid temporary redirects remain warnings. An unreachable optional www alias does not block a healthy apex.
 2. Output the Launch Report using the template below.
 3. Include free, manual post-launch indexing steps:
    - Submit `https://<example.com>/sitemap.xml` in **Google Search Console** (free).

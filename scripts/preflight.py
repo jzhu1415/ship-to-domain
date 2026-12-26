@@ -601,10 +601,19 @@ def _canonical_redirect(source: str, location: str, host: str, port: int) -> boo
             and expected != ""
             and (target.hostname or "").removesuffix(".") == expected
             and (443 if target.port is None else target.port) == port
-            and (origin.scheme == "http" or (origin.hostname or "").removesuffix(".") != expected)
+            and (origin.scheme == "http"
+                 or (origin.hostname or "").removesuffix(".") != expected
+                 or (target.path or "/", target.query) != (origin.path or "/", origin.query))
         )
     except ValueError:
         return False
+
+
+def _wrong_redirect(ctx: PreflightContext, source: str, status: int,
+                    headers: dict[str, str], port: int) -> bool:
+    return status in {301, 302, 303, 307, 308} and not _canonical_redirect(
+        source, headers.get("location", ""), ctx.domain or "", port
+    )
 
 
 def check_http_redirect(ctx: PreflightContext) -> CheckResult:
@@ -623,9 +632,8 @@ def check_http_redirect(ctx: PreflightContext) -> CheckResult:
     try:
         status, headers, _ = http_fetch(http_url, follow_redirects=False)
         location = headers.get("location", "")
-        if status in {301, 308} and _canonical_redirect(
-            http_url, location, ctx.domain or "", parsed.port or 443
-        ):
+        wrong = _wrong_redirect(ctx, http_url, status, headers, parsed.port or 443)
+        if status in {301, 308} and not wrong:
             return CheckResult(
                 id="http-redirect",
                 category="A",
@@ -637,7 +645,7 @@ def check_http_redirect(ctx: PreflightContext) -> CheckResult:
         return CheckResult(
             id="http-redirect",
             category="A",
-            severity="warn",
+            severity="blocker" if wrong else "warn",
             status="fail",
             auto_fixable=True,
             evidence=f"GET {http_url} returned HTTP {status} (Location: {location or 'none'})",
@@ -714,7 +722,15 @@ def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
         www = f"www.{apex}"
         port_suffix = f":{parsed.port}" if parsed.port else ""
         try:
-            s_apex, h_apex, _ = http_fetch(f"https://{apex}{port_suffix}/", follow_redirects=False)
+            apex_url = f"https://{apex}{port_suffix}/"
+            s_apex, h_apex, _ = http_fetch(apex_url, follow_redirects=False)
+            if _wrong_redirect(ctx, apex_url, s_apex, h_apex, parsed.port or 443):
+                return CheckResult(
+                    id="www-canonical-host", category="A", severity="blocker",
+                    status="fail", auto_fixable=True,
+                    evidence=f"Invalid canonical redirect from {apex_url} (HTTP {s_apex})",
+                    fix_hint=f"Redirect to the canonical HTTPS host {ctx.domain} without a loop.",
+                )
         except BaseException as exc:  # noqa: BLE001
             status_val = "unverified" if is_timeout_error(exc) else "fail"
             return CheckResult(
@@ -728,7 +744,15 @@ def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
             )
 
         try:
-            s_www, h_www, _ = http_fetch(f"https://{www}{port_suffix}/", follow_redirects=False)
+            www_url = f"https://{www}{port_suffix}/"
+            s_www, h_www, _ = http_fetch(www_url, follow_redirects=False)
+            if _wrong_redirect(ctx, www_url, s_www, h_www, parsed.port or 443):
+                return CheckResult(
+                    id="www-canonical-host", category="A", severity="blocker",
+                    status="fail", auto_fixable=True,
+                    evidence=f"Invalid canonical redirect from {www_url} (HTTP {s_www})",
+                    fix_hint=f"Redirect to the canonical HTTPS host {ctx.domain} without a loop.",
+                )
         except BaseException as exc:  # noqa: BLE001
             if is_timeout_error(exc):
                 return CheckResult(
@@ -758,13 +782,8 @@ def check_www_canonical_host(ctx: PreflightContext) -> CheckResult:
             )
 
         canonical = (ctx.domain or "").removesuffix(".")
-        if canonical == apex:
-            source, status, headers, destination = www, s_www, h_www, s_apex
-        else:
-            source, status, headers, destination = apex, s_apex, h_apex, s_www
-        if (canonical in {apex, www} and destination == 200 and status in {301, 308}
-                and _canonical_redirect(f"https://{source}{port_suffix}/",
-                                        headers.get("location", ""), canonical, parsed.port or 443)):
+        if ((canonical == apex and s_apex == 200 and s_www in {301, 308})
+                or (canonical == www and s_www == 200 and s_apex in {301, 308})):
             return CheckResult(
                 id="www-canonical-host",
                 category="A",
