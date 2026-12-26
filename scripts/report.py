@@ -523,7 +523,7 @@ def _render_public_index_html(
             ),
             "url": page_url,
             "codeRepository": REPO_URL,
-            "license": "https://polyformproject.org/licenses/noncommercial/1.0.0/",
+            "license": "https://opensource.org/licenses/MIT",
         },
         indent=2,
     ).replace("</", "<\\/")
@@ -681,7 +681,7 @@ def _render_public_index_html(
 
   <footer>
     <span>ship-to-domain &middot; Commit <code>{_esc(commit_sha)}</code> &middot; Built {_esc(generated_at)}</span>
-    <span>Source-available (<a href="{_esc(REPO_URL)}/blob/main/LICENSE">PolyForm Noncommercial 1.0.0</a>) &middot; <a href="{_esc(REPO_URL)}">GitHub</a></span>
+    <span><a href="{_esc(REPO_URL)}/blob/main/LICENSE">MIT License</a> &middot; <a href="{_esc(REPO_URL)}">GitHub</a></span>
   </footer>
 </div>
 
